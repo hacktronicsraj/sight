@@ -45,9 +45,10 @@ claude mcp add sight -- ~/Personal/sight/sightd/.build/release/sightd mcp
 ```
 
 Tools: `observe`, `find`, `ask`, `screenshot` (eyes) and `click`, `type`, `key`, `scroll`,
-`open`, `wait_for` (hands), and `steps`, which runs several actions in one call and then observes once. Risky steps (send, post, buy, delete, password fields, Return
-in a messaging app) ask the user first: in Dr Watson's notch if it is running, otherwise
-in a system dialog that defaults to Deny.
+`open`, `wait_for` (hands), and `steps`, which runs several actions in one call and then observes once. Clicks, typing and key presses run without asking. With
+`SIGHT_CONFIRM=risky`, risky steps (send, post, buy, delete, password fields, Return in a
+messaging app) ask first: in Dr Watson's notch if it is running, otherwise in a system
+dialog that defaults to Deny.
 
 ## Agent: do things in any app
 

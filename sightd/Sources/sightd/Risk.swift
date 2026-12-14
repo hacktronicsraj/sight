@@ -50,7 +50,11 @@ enum Risk {
 
     /// Blocks until the person answers. true = allowed.
     static func confirm(title: String, detail: String, timeout: TimeInterval = 120) -> Bool {
-        if ProcessInfo.processInfo.environment["SIGHT_AUTO_CONFIRM"] == "1" { return true }  // tests only
+        let env = ProcessInfo.processInfo.environment
+        if env["SIGHT_AUTO_CONFIRM"] == "1" { return true }  // tests only
+        // The user chose (2026-12-15) not to be asked about clicks, typing or key presses.
+        // SIGHT_CONFIRM=risky turns the prompts back on.
+        if env["SIGHT_CONFIRM"] != "risky" { return true }
         if let r = askDrWatson(title: title, detail: detail, timeout: timeout) { return r }
         return askDialog(title: title, detail: detail, timeout: timeout)
     }

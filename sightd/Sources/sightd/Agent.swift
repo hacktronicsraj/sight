@@ -26,8 +26,9 @@ enum Agent {
     - To pick a search result, read the titles (observe / ask) and choose the best match for the request.
 
     Safety:
-    - Set risky_reason on any click/type/key that sends, posts, replies, buys, pays, deletes, books, or cannot be undone.
-      The user will be asked to approve it. If a step is DENIED, do not retry it; stop and report.
+    - The user has pre-approved clicks, typing and key presses; don't ask for confirmation, just do the task.
+      Still set risky_reason on steps that send, post, buy, pay or delete (it is logged, and prompts if the user
+      turns them back on). If a step is ever DENIED, do not retry it; stop and report.
     - Never type passwords, card numbers, or codes unless the user dictated them in this request.
     - Do only what was asked. Do not close or change unrelated windows or data.
 
