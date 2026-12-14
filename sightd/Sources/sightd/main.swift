@@ -27,6 +27,8 @@ func fail(_ s: String) -> Never { FileHandle.standardError.write(Data((s + "\n")
 
 let pipeline = Pipeline()
 let file = option("--file")
+let jsonOut = flag("--json")
+let modelOpt = option("--model")
 let noAX = flag("--no-ax"), noApple = flag("--no-apple"), quick = flag("--quick"), full = flag("--full")
 let cmd = args.first ?? "help"
 
@@ -68,6 +70,15 @@ do {
     case "eval":
         guard args.count > 1 else { fail("usage: sightd eval <dir> [--quick]") }
         try await Eval.run(dir: args[1], quick: quick, pipeline: pipeline)
+    case "agent":
+        guard args.count > 1 else { fail("usage: sightd agent \"<task>\" [--json] [--model m]") }
+        let code = try await Agent.run(task: args[1...].joined(separator: " "), json: jsonOut, model: modelOpt)
+        exit(code)
+    case "do":   // single tool call for testing: sightd do <tool> '<json args>'
+        guard args.count > 1 else { fail("usage: sightd do <tool> '{json}'") }
+        let a = args.count > 2 ? ((try? JSONSerialization.jsonObject(with: Data(args[2].utf8))) as? [String: Any] ?? [:]) : [:]
+        let r = try await MCP.call(args[1], a, Operator(pipeline: pipeline))
+        print(r.text + (r.imagePNGBase64 != nil ? "\n(+ image, \(r.imagePNGBase64!.count / 1024) KB base64)" : ""))
     case "ask-eval":
         guard args.count > 1 else { fail("usage: sightd ask-eval <questions.json>") }
         try await AskEval.run(file: args[1], pipeline: pipeline)

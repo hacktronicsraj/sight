@@ -92,8 +92,15 @@ HTTP on 127.0.0.1.
   (hand-written Q&A). Results in README.
 - **4 — macOS 27 + Foundation Models** ✅ macOS 27.2.1, CLT 27.2 (no full Xcode: runtime
   `DynamicGenerationSchema` instead of `@Generable`). Image attachments work.
-- **5 — clients**: MCP ready (`claude mcp add sight -- …/sightd mcp`); Dr Watson hotkey and
-  Vidura/ATLAS tool still to wire.
+- **5 — clients**: MCP ready (`claude mcp add sight -- …/sightd mcp`); Vidura/ATLAS tool still
+  to wire.
+- **6 — agent (any app, by voice)** ✅ 2026-12-15. Claude plans and Sight sees and acts locally.
+  `sightd agent` runs `claude -p` with only the Sight MCP tools: observe/find/ask/screenshot
+  plus click/type/key/scroll/open/wait_for, using CGEvent and NSWorkspace. Risky steps go
+  through Dr Watson's agent-prompt socket, falling back to a dialog that defaults to Deny.
+  The Dr Watson command bar (⌥⇧⌘Space) is what Wispr Flow dictates into. Live tests:
+  YouTube search and seek to a timestamp (31 s), Calculator 23×47 (42 s), Finder
+  newest downloads (51 s).
 - **later**: PDFs (Vision `RecognizeDocumentsRequest`), camera, more eval apps, icon-only
   buttons without AX (the main remaining miss), MLX Swift LM to drop the Python sidecar.
 

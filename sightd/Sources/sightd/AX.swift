@@ -15,7 +15,7 @@ struct AXNode: Codable {
 
     /// The best human-readable name for matching against a query.
     var name: String {
-        [title, label, value, identifier].compactMap { $0 }.first { !$0.isEmpty } ?? ""
+        [title, label, value, identifier].compactMap { $0 }.first { !$0.isEmpty && !(subrole == "AXSecureTextField" && $0 == value) } ?? ""
     }
 }
 
@@ -45,6 +45,15 @@ enum AX {
             for k in kids.reversed() { stack.append((k, depth + 1)) }
         }
         return (app.localizedName ?? "", out)
+    }
+
+    /// The element that has keyboard focus in the frontmost app.
+    static func focusedElement() -> AXNode? {
+        guard let app = NSWorkspace.shared.frontmostApplication else { return nil }
+        let appEl = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(appEl, 0.5)
+        guard let el: AXUIElement = attr(appEl, kAXFocusedUIElementAttribute) else { return nil }
+        return makeNode(el, depth: 0)
     }
 
     private static func makeNode(_ el: AXUIElement, depth: Int) -> AXNode? {

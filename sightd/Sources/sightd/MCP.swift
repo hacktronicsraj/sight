@@ -1,51 +1,67 @@
 import Foundation
 
-/// MCP over stdio (JSON-RPC 2.0, newline-delimited). Tools run the pipeline in-process.
+/// MCP over stdio (JSON-RPC 2.0, newline-delimited). Tools run in-process.
 ///   claude mcp add sight -- /path/to/sightd mcp
 enum MCP {
     static let tools: [[String: Any]] = [
-        tool("screen_context", "Structured view of the frontmost window (or an image file): OCR text lines and accessibility elements with global screen-point boxes.",
-             ["file": str("Optional absolute path to an image instead of the screen"),
-              "max_items": ["type": "integer", "description": "Cap per list (default 150)"]], []),
-        tool("locate", "Find a UI element or object on screen and return its exact box and click point (global screen points). Combines the accessibility tree, Apple Vision OCR and LFM3-VL pointing.",
-             ["query": str("What to find, e.g. 'the Send button' or 'the \"Save\" button'"),
-              "file": str("Optional absolute image path")], ["query"]),
-        tool("ask", "Answer a question about what is on screen (or in an image) using local models only. Returns answer, confidence and evidence.",
-             ["question": str("The question"), "file": str("Optional absolute image path")], ["question"]),
+        tool("observe", "Look at the frontmost window: app, window, focused element, numbered interactive elements with centers, and on-screen text. Call this before acting and after anything changes. Element ids stay valid until the next observe.",
+             ["filter": str("Optional words to keep only matching elements, e.g. 'search' or 'play'")], []),
+        tool("find", "Locate one element by description when it is not in observe's list (uses accessibility, OCR and a local vision model). Returns a new element id.",
+             ["query": str("e.g. 'the search box', 'the first video thumbnail'")], ["query"]),
+        tool("ask", "Ask a local vision model a question about the current screen (what is shown, what a chart says, which item is selected). Cheap; use before screenshot.",
+             ["question": str("The question")], ["question"]),
+        tool("screenshot", "Get an image of the frontmost window. Use only when observe/ask are not enough (visual-only content).", [:], []),
+        tool("click", "Click an element by id (preferred), by description, or at x,y screen points.",
+             ["id": int("Element id from observe/find"), "query": str("Description, if no id"),
+              "x": num("Screen x (points)"), "y": num("Screen y (points)"),
+              "button": str("left (default) or right"), "count": int("1 (default) or 2 for double-click"),
+              "risky_reason": str("Set if this click sends, buys, deletes, posts, or is otherwise hard to undo; the user will be asked first")], []),
+        tool("type", "Type text into the focused field, or click a field (id/query) first. submit=true presses Return after typing.",
+             ["text": str("Text to type"), "id": int("Field id to click first"), "query": str("Field description to click first"),
+              "submit": ["type": "boolean", "description": "Press Return after typing"],
+              "risky_reason": str("Set if submitting sends a message, posts, or pays")], ["text"]),
+        tool("key", "Press a key or shortcut: 'return', 'escape', 'tab', 'space', 'cmd+l', 'cmd+t', 'cmd+shift+t', 'left', 'pagedown', 'f5'.",
+             ["combo": str("Key combo"), "risky_reason": str("Set if this key sends/deletes/buys")], ["combo"]),
+        tool("scroll", "Scroll the window (or at an element id / point).",
+             ["direction": str("down (default), up, left, right"), "amount": int("Lines, default 10"),
+              "id": int("Element to scroll at"), "x": num("Screen x"), "y": num("Screen y")], []),
+        tool("open", "Open an app by name and/or a URL (in the default browser, or in the given app). Prefer this over clicking through menus; URLs with query parameters (search, timestamps) skip many steps.",
+             ["app": str("App name, e.g. 'Google Chrome', 'Spotify', 'Notes'"), "url": str("URL or file path")], []),
+        tool("wait_for", "Wait until some text or element name appears on screen (e.g. after a page load).",
+             ["text": str("Text to wait for"), "timeout": num("Seconds, default 8, max 30")], ["text"]),
     ]
 
     static func run(pipeline: Pipeline) async {
+        let op = Operator(pipeline: pipeline)
         while let line = readLine(strippingNewline: true) {
             guard let d = line.data(using: .utf8),
                   let msg = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] else { continue }
-            let id = msg["id"]
+            guard let id = msg["id"] else { continue }  // notifications
             let method = msg["method"] as? String ?? ""
             let params = msg["params"] as? [String: Any] ?? [:]
-            guard id != nil else { continue }  // notifications
             var result: Any = [:]
             var error: [String: Any]?
             switch method {
             case "initialize":
                 result = ["protocolVersion": (params["protocolVersion"] as? String) ?? "2025-06-18",
                           "capabilities": ["tools": [:]],
-                          "serverInfo": ["name": "sight", "version": "1.0.0"]]
+                          "serverInfo": ["name": "sight", "version": "2.0.0"]]
             case "tools/list":
                 result = ["tools": tools]
             case "tools/call":
                 let name = params["name"] as? String ?? ""
                 let a = params["arguments"] as? [String: Any] ?? [:]
-                do {
-                    let text = try await call(name, a, pipeline)
-                    result = ["content": [["type": "text", "text": text]]]
-                } catch {
-                    result = ["content": [["type": "text", "text": "error: \(error)"]], "isError": true]
-                }
+                let r: Operator.Result
+                do { r = try await call(name, a, op) } catch { r = .init(text: "error: \(error)", isError: true) }
+                var content: [[String: Any]] = [["type": "text", "text": r.text]]
+                if let img = r.imagePNGBase64 { content.append(["type": "image", "data": img, "mimeType": "image/png"]) }
+                result = ["content": content, "isError": r.isError]
             case "ping":
                 result = [:]
             default:
                 error = ["code": -32601, "message": "method not found: \(method)"]
             }
-            var reply: [String: Any] = ["jsonrpc": "2.0", "id": id!]
+            var reply: [String: Any] = ["jsonrpc": "2.0", "id": id]
             if let error { reply["error"] = error } else { reply["result"] = result }
             if let out = try? JSONSerialization.data(withJSONObject: reply) {
                 FileHandle.standardOutput.write(out + Data("\n".utf8))
@@ -53,30 +69,33 @@ enum MCP {
         }
     }
 
-    static func call(_ name: String, _ a: [String: Any], _ p: Pipeline) async throws -> String {
-        let file = a["file"] as? String
+    static func call(_ name: String, _ a: [String: Any], _ op: Operator) async throws -> Operator.Result {
+        func s(_ k: String) -> String? { (a[k] as? String).flatMap { $0.isEmpty ? nil : $0 } }
+        func i(_ k: String) -> Int? { (a[k] as? Int) ?? (a[k] as? Double).map(Int.init) ?? (a[k] as? String).flatMap(Int.init) }
+        func n(_ k: String) -> Double? { (a[k] as? Double) ?? (a[k] as? Int).map(Double.init) }
         switch name {
-        case "screen_context":
-            var c = p.context(try await p.snapshot(file: file))
-            let cap = a["max_items"] as? Int ?? 150
-            c.text = Array(c.text.prefix(cap)); c.elements = Array(c.elements.prefix(cap))
-            return String(decoding: try encode(c), as: UTF8.self)
-        case "locate":
-            guard let q = a["query"] as? String else { throw SightError("query required") }
-            var c = try await p.locate(q, in: try await p.snapshot(file: file))
-            c.text = []; c.elements = []
-            return String(decoding: try encode(c), as: UTF8.self)
-        case "ask":
-            guard let q = a["question"] as? String else { throw SightError("question required") }
-            var c = try await p.ask(q, in: try await p.snapshot(file: file))
-            c.text = []; c.elements = []
-            return String(decoding: try encode(c), as: UTF8.self)
-        default:
-            throw SightError("unknown tool \(name)")
+        case "observe": return try await op.observe(filter: s("filter"))
+        case "find": return try await op.find(s("query") ?? "")
+        case "ask": return try await op.ask(s("question") ?? "")
+        case "screenshot": return try await op.screenshot()
+        case "click":
+            return try await op.click(id: i("id"), query: s("query"), x: n("x"), y: n("y"),
+                                      button: s("button") ?? "left", count: i("count") ?? 1, reason: s("risky_reason"))
+        case "type":
+            guard let t = a["text"] as? String else { throw SightError("text required") }
+            return try await op.type(t, id: i("id"), query: s("query"), submit: a["submit"] as? Bool ?? false, reason: s("risky_reason"))
+        case "key": return try await op.key(s("combo") ?? "", reason: s("risky_reason"))
+        case "scroll":
+            return try await op.scroll(id: i("id"), x: n("x"), y: n("y"), direction: s("direction") ?? "down", amount: i("amount") ?? 10)
+        case "open": return try await op.open(app: s("app"), url: s("url"))
+        case "wait_for": return try await op.waitFor(s("text") ?? "", timeout: n("timeout") ?? 8)
+        default: throw SightError("unknown tool \(name)")
         }
     }
 
     private static func str(_ d: String) -> [String: Any] { ["type": "string", "description": d] }
+    private static func int(_ d: String) -> [String: Any] { ["type": "integer", "description": d] }
+    private static func num(_ d: String) -> [String: Any] { ["type": "number", "description": d] }
     private static func tool(_ n: String, _ d: String, _ props: [String: Any], _ req: [String]) -> [String: Any] {
         ["name": n, "description": d, "inputSchema": ["type": "object", "properties": props, "required": req]]
     }

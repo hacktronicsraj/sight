@@ -44,7 +44,30 @@ MCP (Claude Code, other agents):
 claude mcp add sight -- ~/Personal/sight/sightd/.build/release/sightd mcp
 ```
 
-Tools: `screen_context`, `locate`, `ask`.
+Tools: `observe`, `find`, `ask`, `screenshot` (eyes) and `click`, `type`, `key`, `scroll`,
+`open`, `wait_for` (hands). Risky steps (send, post, buy, delete, password fields, Return
+in a messaging app) ask the user first: in Dr Watson's notch if it is running, otherwise
+in a system dialog that defaults to Deny.
+
+## Agent: do things in any app
+
+```sh
+$B agent "open youtube in chrome, search 3blue1brown neural network, play the first video from 2:30"
+$B agent --json "..."      # one JSON event per line: start/step/say/warn/done/error/cancelled
+$B do click '{"query":"Send"}'   # one tool call, for testing
+```
+
+Claude plans (Claude Code headless, `claude -p`, on your subscription, with only the Sight
+MCP tools enabled). Sight sees and acts locally: Claude gets structured text (the AX tree,
+OCR, and numbered elements) and a screenshot only when it asks for one. Ctrl-C or SIGTERM
+stops the run.
+
+**Voice (Wispr Flow).** Dr Watson has a command bar: press **⌥⇧⌘Space**, dictate with Wispr
+Flow (or type), then press Return. The bar sits under the notch and shows each step. While
+the agent works, the bar never takes the keyboard and is hidden from screen capture. Press
+⌥⇧⌘Space again, or the stop button, to stop it. Dr Watson runs
+`~/Personal/sight/sightd/.build/release/sightd` (override with `SIGHT_BIN`). Because Dr Watson
+launches it, **Dr Watson** needs the Accessibility and Screen Recording permissions.
 
 ## How it works
 
@@ -124,3 +147,7 @@ scripts/   run.sh, install-agents.sh
   locate tie-breaker; `SIGHT_DEBUG=1` logs.
 - Eval: `sightd ask-eval eval/ask-eval.json` (format in `Eval.swift`); `SIGHT_EVAL_ONLY=<text>`
   and `SIGHT_EVAL_METHODS=a,b` narrow a run.
+- Agent: `SIGHT_CLAUDE` sets the `claude` path (default `~/.local/bin/claude`).
+  `SIGHT_AUTO_CONFIRM=1` skips risk prompts, and is meant for tests only. Run
+  `sightd ocr` once after rebuilding, so the first agent step doesn't pay the OCR
+  compile cost.

@@ -32,6 +32,7 @@ struct Located: Codable {
     var box: Box
     var source: String            // "ax" | "ocr" | "vlm"
     var confidence: Double?
+    var value: String? = nil      // AX value when it differs from the name (text field contents, URL)
 }
 
 struct Target: Codable {
@@ -107,7 +108,11 @@ final class Pipeline {
         let f = s.frame
         let elements = s.ax.filter { n in
             n.role != "AXWindow" && (Match.interactive.contains(n.role) || !n.name.isEmpty)
-        }.map { Located(text: $0.name, role: $0.role, box: Box(x: $0.x, y: $0.y, w: $0.w, h: $0.h), source: "ax") }
+        }.map { n -> Located in
+            let secure = n.subrole == "AXSecureTextField"
+            let v = (secure || n.value == n.name) ? nil : n.value
+            return Located(text: n.name, role: n.role, box: Box(x: n.x, y: n.y, w: n.w, h: n.h), source: "ax", value: v)
+        }
         return VisualContext(
             source: .init(kind: f.isScreen ? (s.ax.isEmpty ? "screen" : "window") : "file", app: f.app,
                           title: f.windowTitle, bounds: f.bounds, scale: f.scale, image: s.imagePath),
