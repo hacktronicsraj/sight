@@ -66,7 +66,13 @@ stops the run.
 **Voice (Wispr Flow).** Dr Watson has a command bar: press **⌥⇧⌘Space**, dictate with Wispr
 Flow (or type), then press Return. The bar sits under the notch and shows each step. While
 the agent works, the bar never takes the keyboard and is hidden from screen capture. Press
-⌥⇧⌘Space again, or the stop button, to stop it. Dr Watson runs
+⌥⇧⌘Space again, or the stop button, to stop it.
+
+**Hands-free:** hold **fn + control** and speak. Dr Watson opens the bar, Wispr Flow pastes
+your words into it, and the task runs without Return. For this, Wispr's fn + control has to
+be push-to-talk: in Wispr, Settings → Shortcuts, move Command Mode off fn + control and add
+fn + control to push-to-talk. Wispr keeps shortcuts with your account, so editing its config
+file doesn't stick. Dr Watson runs
 `~/Personal/sight/sightd/.build/release/sightd` (override with `SIGHT_BIN`). Because Dr Watson
 launches it, **Dr Watson** needs the Accessibility and Screen Recording permissions.
 
