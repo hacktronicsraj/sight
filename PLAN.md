@@ -66,6 +66,21 @@ HTTP on 127.0.0.1.
 | Vision OCR, full Retina | 82 lines, ~1.1 s (debug build) |
 | AX tree, front window | 286 elements, 86 ms |
 
+## Prior art (checked 2026-12-14)
+
+- Nobody found shipping LFM3-VL + Apple Intelligence fused for accuracy.
+- Closest: Haruhiyuki/vision-mcp (AX → Apple Vision OCR → visual model as fallback,
+  cheapest signal first); JPWORLD/vision-agent (local Ollama VLM + Vision OCR, no AX);
+  peakmojo/macos-visual-agent (AX + Vision done, local LLM "coming soon");
+  BillJr99/OSScreenObserver (AX + Tesseract + Claude Vision, not local).
+- Apple's own WWDC26 pattern: Foundation Models image prompts + Vision tools (OCRTool).
+- macOS 27 Foundation Models has a pluggable `LanguageModel` protocol (WWDC26 session
+  339); MLX models can sit behind the same `LanguageModelSession` API. Re-evaluate the
+  Python sidecar in Phase 4: if MLX Swift LM runs LFM3-VL with image attachments,
+  everything can be one Swift process.
+- tayarndt/LFM3-VL-2B-CoreAI: community Core AI conversion, macOS 27.2+, fixed 512×512
+  input (too small for screens without tiling), fp16 3.8 GB. Watch, don't depend on.
+
 ## Phases
 
 - **0 — spike** ✅ model runs, OCR + AX probes (`sightd ax|ocr`), latency known.
