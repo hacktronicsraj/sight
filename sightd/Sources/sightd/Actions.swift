@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 import CoreGraphics
 import Foundation
 
@@ -20,17 +21,70 @@ enum Actions {
         }
     }
 
-    /// Types arbitrary Unicode text (layout-independent).
+    /// Types text. Characters the current keyboard layout can produce are sent as real
+    /// key presses (with Shift/Option as needed), because some apps (SwiftUI fields,
+    /// Calculator) ignore synthetic unicode-string events. Anything else falls back to a
+    /// unicode-string event, which most text fields accept.
     static func type(_ text: String) {
-        for chunk in text.chunked(16) {
-            let utf16 = Array(chunk.utf16)
-            for down in [true, false] {
-                let e = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: down)
-                e?.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: utf16)
-                post(e)
+        let map = layoutMap()
+        for ch in text {
+            if ch == "\n" { try? key("return"); usleep(12_000); continue }
+            if ch == "\t" { try? key("tab"); usleep(12_000); continue }
+            if let (code, flags) = map[ch] {
+                for down in [true, false] {
+                    let e = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down)
+                    e?.flags = flags
+                    post(e)
+                }
+            } else {
+                let utf16 = Array(String(ch).utf16)
+                for down in [true, false] {
+                    let e = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: down)
+                    e?.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: utf16)
+                    post(e)
+                }
             }
-            usleep(12_000)
+            usleep(8_000)
         }
+    }
+
+    /// Character → (key code, modifiers) for the current keyboard layout, built once with
+    /// UCKeyTranslate over all key codes with no modifier, Shift, Option and Shift+Option.
+    nonisolated(unsafe) private static var cachedLayout: (id: String, map: [Character: (CGKeyCode, CGEventFlags)])?
+    private static func layoutMap() -> [Character: (CGKeyCode, CGEventFlags)] {
+        guard let src = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue(),
+              let idPtr = TISGetInputSourceProperty(src, kTISPropertyInputSourceID),
+              let dataPtr = TISGetInputSourceProperty(src, kTISPropertyUnicodeKeyLayoutData) else { return [:] }
+        let id = Unmanaged<CFString>.fromOpaque(idPtr).takeUnretainedValue() as String
+        if let c = cachedLayout, c.id == id { return c.map }
+        let data = Unmanaged<CFData>.fromOpaque(dataPtr).takeUnretainedValue() as Data
+        var map: [Character: (CGKeyCode, CGEventFlags)] = [:]
+        // Plainest combination wins: try no modifier first.
+        let mods: [(UInt32, CGEventFlags)] = [(0, []), (UInt32(shiftKey >> 8), .maskShift),
+                                              (UInt32(optionKey >> 8), .maskAlternate),
+                                              (UInt32((shiftKey | optionKey) >> 8), [.maskShift, .maskAlternate])]
+        data.withUnsafeBytes { raw in
+            guard let layout = raw.baseAddress?.assumingMemoryBound(to: UCKeyboardLayout.self) else { return }
+            for (carbonMod, flags) in mods {
+                for code in 0..<128 {
+                    // Skip the keypad and function keys; their characters duplicate the main keys.
+                    if (65...92).contains(code) || code > 95 { continue }
+                    var dead: UInt32 = 0
+                    var chars = [UniChar](repeating: 0, count: 4)
+                    var len = 0
+                    let st = UCKeyTranslate(layout, UInt16(code), UInt16(kUCKeyActionDown), carbonMod,
+                                            UInt32(LMGetKbdType()), OptionBits(kUCKeyTranslateNoDeadKeysBit),
+                                            &dead, 4, &len, &chars)
+                    guard st == noErr, len == 1, dead == 0 else { continue }
+                    let str = String(utf16CodeUnits: chars, count: len)
+                    guard let ch = str.first, str.count == 1, !ch.isWhitespace || ch == " ",
+                          ch.unicodeScalars.allSatisfy({ $0.value >= 0x20 && $0.value != 0x7F }) else { continue }
+                    if map[ch] == nil { map[ch] = (CGKeyCode(code), flags) }
+                }
+            }
+        }
+        cachedLayout = (id, map)
+        return map
     }
 
     /// Presses a key combo like "cmd+l", "return", "shift+tab", "cmd+shift+t", "space".

@@ -45,7 +45,7 @@ claude mcp add sight -- ~/Personal/sight/sightd/.build/release/sightd mcp
 ```
 
 Tools: `observe`, `find`, `ask`, `screenshot` (eyes) and `click`, `type`, `key`, `scroll`,
-`open`, `wait_for` (hands). Risky steps (send, post, buy, delete, password fields, Return
+`open`, `wait_for` (hands), and `steps`, which runs several actions in one call and then observes once. Risky steps (send, post, buy, delete, password fields, Return
 in a messaging app) ask the user first: in Dr Watson's notch if it is running, otherwise
 in a system dialog that defaults to Deny.
 
@@ -147,7 +147,12 @@ scripts/   run.sh, install-agents.sh
   locate tie-breaker; `SIGHT_DEBUG=1` logs.
 - Eval: `sightd ask-eval eval/ask-eval.json` (format in `Eval.swift`); `SIGHT_EVAL_ONLY=<text>`
   and `SIGHT_EVAL_METHODS=a,b` narrow a run.
-- Agent: `SIGHT_CLAUDE` sets the `claude` path (default `~/.local/bin/claude`).
+- Agent: `SIGHT_CLAUDE` sets the `claude` path (default `~/.local/bin/claude`), and
+  `SIGHT_MODEL` (or `--model`) picks the Claude model. Each step costs about 1.2 s of planning,
+  so speed comes from fewer round trips (`steps`), not a smaller model. Sonnet timed the same
+  as the default on Calculator. Calculator: 22 s → 7 s; a YouTube search plus seek: 31 s → 15 s.
+- Typing uses real key codes for the current keyboard layout, with a unicode fallback for
+  other characters, because SwiftUI fields (including Calculator) ignore unicode-only key events.
   `SIGHT_AUTO_CONFIRM=1` skips risk prompts, and is meant for tests only. Run
   `sightd ocr` once after rebuilding, so the first agent step doesn't pay the OCR
   compile cost.

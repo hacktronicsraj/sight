@@ -29,6 +29,11 @@ enum MCP {
              ["app": str("App name, e.g. 'Google Chrome', 'Spotify', 'Notes'"), "url": str("URL or file path")], []),
         tool("wait_for", "Wait until some text or element name appears on screen (e.g. after a page load).",
              ["text": str("Text to wait for"), "timeout": num("Seconds, default 8, max 30")], ["text"]),
+        tool("steps", "Run several actions in one call, in order, then observe once. Use whenever you already know the next few actions (pressing a sequence of buttons, open → wait_for → type, cmd+l → type URL). Stops at the first failed or denied step. Element ids come from the latest observe; an observe inside the list refreshes them.",
+             ["steps": ["type": "array", "description": "Actions, each an object with a 'tool' (click, type, key, scroll, open, wait_for, observe) plus that tool's arguments, e.g. {\"tool\":\"click\",\"id\":7}",
+                        "items": ["type": "object", "properties": ["tool": str("Tool name")], "required": ["tool"]]],
+              "observe_after": ["type": "boolean", "description": "Observe at the end (default true)"],
+              "filter": str("Optional filter for that final observe")], ["steps"]),
     ]
 
     static func run(pipeline: Pipeline) async {
@@ -45,7 +50,7 @@ enum MCP {
             case "initialize":
                 result = ["protocolVersion": (params["protocolVersion"] as? String) ?? "2025-06-18",
                           "capabilities": ["tools": [:]],
-                          "serverInfo": ["name": "sight", "version": "2.0.0"]]
+                          "serverInfo": ["name": "sight", "version": "2.1.0"]]
             case "tools/list":
                 result = ["tools": tools]
             case "tools/call":
@@ -89,6 +94,30 @@ enum MCP {
             return try await op.scroll(id: i("id"), x: n("x"), y: n("y"), direction: s("direction") ?? "down", amount: i("amount") ?? 10)
         case "open": return try await op.open(app: s("app"), url: s("url"))
         case "wait_for": return try await op.waitFor(s("text") ?? "", timeout: n("timeout") ?? 8)
+        case "steps":
+            guard let list = a["steps"] as? [[String: Any]], !list.isEmpty else { throw SightError("steps: give a non-empty list") }
+            let allowed: Set<String> = ["click", "type", "key", "scroll", "open", "wait_for", "observe"]
+            var out: [String] = []
+            for (k, step) in list.prefix(25).enumerated() {
+                let tool = step["tool"] as? String ?? ""
+                guard allowed.contains(tool) else {
+                    out.append("\(k + 1). \(tool): not allowed in steps; stopped")
+                    return .init(text: out.joined(separator: "\n"), isError: true)
+                }
+                let r: Operator.Result
+                do { r = try await call(tool, step, op) } catch { r = .init(text: "error: \(error)", isError: true) }
+                out.append("\(k + 1). \(tool): \(tool == "observe" ? "done" : r.text)")
+                if r.isError {
+                    out.append("stopped at step \(k + 1); later steps were not run.")
+                    return .init(text: out.joined(separator: "\n"), isError: true)
+                }
+            }
+            if list.count > 25 { out.append("only the first 25 steps were run") }
+            if a["observe_after"] as? Bool ?? true {
+                try await Task.sleep(nanoseconds: 300_000_000)
+                out.append("\n" + (try await op.observe(filter: s("filter"))).text)
+            }
+            return .init(text: out.joined(separator: "\n"))
         default: throw SightError("unknown tool \(name)")
         }
     }

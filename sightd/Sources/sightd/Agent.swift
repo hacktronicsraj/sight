@@ -10,6 +10,9 @@ enum Agent {
 
     How to work:
     - Loop: observe → act → check the result (observe, wait_for, or ask) → next step.
+    - Be fast: every tool call is a round trip. When you know several next actions, send them together with
+      `steps` (e.g. click the buttons 7, ×, 8, = in one call; or open → wait_for → type). `steps` ends with a fresh
+      observe, so you rarely need a separate observe. Don't re-observe just to confirm something `steps` already showed.
     - Take shortcuts. Open apps and URLs directly with `open` instead of clicking through menus.
       URLs can carry the work: YouTube search https://www.youtube.com/results?search_query=WORDS ;
       YouTube timestamp: add &t=SECONDS to a watch URL (12:34 → t=754) ; Google https://www.google.com/search?q=WORDS ;
@@ -47,7 +50,7 @@ enum Agent {
                     "--tools", "", "--strict-mcp-config", "--mcp-config", mcpJSON,
                     "--allowedTools", "mcp__sight", "--setting-sources", "",
                     "--append-system-prompt", systemPrompt]
-        if let model { args += ["--model", model] }
+        if let model = model ?? ProcessInfo.processInfo.environment["SIGHT_MODEL"] { args += ["--model", model] }
 
         let p = Process()
         p.executableURL = URL(fileURLWithPath: claudePath())
@@ -130,6 +133,9 @@ enum Agent {
         case "scroll": return "Scrolling \(v("direction") ?? "down")"
         case "open": return "Opening " + [v("app"), v("url")].compactMap { $0 }.joined(separator: " ")
         case "wait_for": return "Waiting for \"\(v("text") ?? "")\""
+        case "steps":
+            let list = (a["steps"] as? [[String: Any]]) ?? []
+            return list.map { describe(tool: $0["tool"] as? String ?? "", input: $0) }.joined(separator: " → ")
         default: return name
         }
     }
