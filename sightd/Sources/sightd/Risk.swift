@@ -95,11 +95,33 @@ enum Risk {
         return (reply?["answer"] as? String) == "allow"
     }
 
-    static func askDialog(title: String, detail: String, timeout: TimeInterval) -> Bool {
+    /// Something only the user can do (sign-in, 2FA, password, admin/Touch ID prompt):
+    /// ask them to do it and wait. true = they finished and Sight should continue.
+    /// Always asks, whatever SIGHT_CONFIRM says. Waits up to 10 minutes.
+    static func handoff(_ reason: String) -> Bool {
+        if ProcessInfo.processInfo.environment["SIGHT_AUTO_CONFIRM"] == "1" { return true }
+        let title = "Your turn: \(reason)"
+        let detail = "Sight paused. Do this yourself, then press Allow to let Sight continue. Deny stops the task."
+        let deadline = Date().addingTimeInterval(600)
+        while Date() < deadline {
+            let asked = Date()
+            if let r = askDrWatson(title: title, detail: detail, timeout: 600) { return r }
+            // Dr Watson is missing (instant nil): fall back to a dialog. A prompt that
+            // expired unanswered (Dr Watson drops them after a few minutes): ask again.
+            if Date().timeIntervalSince(asked) < 5 {
+                return askDialog(title: title, detail: detail, timeout: deadline.timeIntervalSinceNow,
+                                 buttons: ("Stop", "Continue"))
+            }
+        }
+        return false
+    }
+
+    static func askDialog(title: String, detail: String, timeout: TimeInterval,
+                          buttons: (no: String, yes: String) = ("Deny", "Allow")) -> Bool {
         func esc(_ s: String) -> String { s.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") }
         let script = """
-        display dialog "\(esc(detail))" with title "Sight: \(esc(title))" buttons {"Deny", "Allow"} \
-        default button "Deny" cancel button "Deny" giving up after \(Int(timeout)) with icon caution
+        display dialog "\(esc(detail))" with title "Sight: \(esc(title))" buttons {"\(buttons.no)", "\(buttons.yes)"} \
+        default button "\(buttons.no)" cancel button "\(buttons.no)" giving up after \(Int(timeout)) with icon caution
         """
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
@@ -108,6 +130,6 @@ enum Risk {
         guard (try? p.run()) != nil else { return false }
         p.waitUntilExit()
         let s = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-        return p.terminationStatus == 0 && s.contains("button returned:Allow") && !s.contains("gave up:true")
+        return p.terminationStatus == 0 && s.contains("button returned:\(buttons.yes)") && !s.contains("gave up:true")
     }
 }

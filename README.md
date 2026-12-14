@@ -45,7 +45,20 @@ claude mcp add sight -- ~/Personal/sight/sightd/.build/release/sightd mcp
 ```
 
 Tools: `observe`, `find`, `ask`, `screenshot` (eyes) and `click`, `type`, `key`, `scroll`,
-`open`, `wait_for` (hands), and `steps`, which runs several actions in one call and then observes once. Clicks, typing and key presses run without asking. With
+`open`, `wait_for`, `drag`, `hover` (hands); `steps`, which runs several actions in one call and
+then observes once; and `handoff`, which pauses for things only you can do (sign-in, 2FA, a
+password, an admin or Touch ID prompt), shows them in Dr Watson's notch, and continues when you
+press Allow.
+
+Hard cases:
+- **Unlabeled icons:** `observe icons=true` names them with LFM3, cached on disk by pixels, and
+  marks them `icon(guess)`. When `find` isn't sure, it names the icons, then falls back to a
+  marked screenshot with numbered boxes, which Claude picks from. Window traffic lights are
+  named by position.
+- **Multi-monitor:** capture follows the display that holds the front window.
+- **Ids:** element ids are stable within a run (same role, name and place → same id).
+- **Typing:** after typing, the field is read back, so dropped, reordered or autocorrected
+  characters are visible to the planner. Clicks, typing and key presses run without asking. With
 `SIGHT_CONFIRM=risky`, risky steps (send, post, buy, delete, password fields, Return in a
 messaging app) ask first: in Dr Watson's notch if it is running, otherwise in a system
 dialog that defaults to Deny.

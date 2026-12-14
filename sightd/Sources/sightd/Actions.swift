@@ -21,6 +21,48 @@ enum Actions {
         }
     }
 
+    /// Presses at `from`, moves in small steps to `to`, releases. `flags` holds modifiers
+    /// during the drag (e.g. Option to copy in Finder).
+    static func drag(from: (Double, Double), to: (Double, Double), seconds: Double = 0.6, flags: CGEventFlags = []) {
+        let a = CGPoint(x: from.0, y: from.1), b = CGPoint(x: to.0, y: to.1)
+        post(CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: a, mouseButton: .left))
+        usleep(80_000)
+        let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: a, mouseButton: .left)
+        down?.flags = flags; post(down)
+        usleep(150_000)   // many apps need a pause before a press becomes a drag
+        let steps = max(8, Int(seconds * 60))
+        for i in 1...steps {
+            let t = Double(i) / Double(steps)
+            let e = t < 0.5 ? 2 * t * t : 1 - pow(-2 * t + 2, 2) / 2   // ease in-out
+            let p = CGPoint(x: a.x + (b.x - a.x) * e, y: a.y + (b.y - a.y) * e)
+            let ev = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDragged, mouseCursorPosition: p, mouseButton: .left)
+            ev?.flags = flags; post(ev)
+            usleep(useconds_t(seconds / Double(steps) * 1_000_000))
+        }
+        usleep(120_000)   // let drop targets highlight before release
+        let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: b, mouseButton: .left)
+        up?.flags = flags; post(up)
+    }
+
+    /// Moves the pointer without clicking (hover menus, tooltips).
+    static func move(x: Double, y: Double) {
+        post(CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: CGPoint(x: x, y: y), mouseButton: .left))
+    }
+
+    static func flags(_ mods: String?) -> CGEventFlags {
+        var f: CGEventFlags = []
+        for part in (mods ?? "").lowercased().split(whereSeparator: { $0 == "+" || $0 == "," || $0 == " " }) {
+            switch part {
+            case "cmd", "command": f.insert(.maskCommand)
+            case "shift": f.insert(.maskShift)
+            case "alt", "option", "opt": f.insert(.maskAlternate)
+            case "ctrl", "control": f.insert(.maskControl)
+            default: break
+            }
+        }
+        return f
+    }
+
     /// Types text. Characters the current keyboard layout can produce are sent as real
     /// key presses (with Shift/Option as needed), because some apps (SwiftUI fields,
     /// Calculator) ignore synthetic unicode-string events. Anything else falls back to a
@@ -35,6 +77,7 @@ enum Actions {
                     let e = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down)
                     e?.flags = flags
                     post(e)
+                    if down { usleep(3_000) }   // a held key, not a zero-length tap: Electron drops/reorders those
                 }
             } else {
                 let utf16 = Array(String(ch).utf16)
@@ -44,7 +87,7 @@ enum Actions {
                     post(e)
                 }
             }
-            usleep(8_000)
+            usleep(12_000)
         }
     }
 

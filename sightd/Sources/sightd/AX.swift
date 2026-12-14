@@ -10,12 +10,20 @@ struct AXNode: Codable {
     var label: String?      // AXDescription
     var value: String?
     var identifier: String?
+    var help: String? = nil  // AXHelp (tooltip), read only for otherwise unnamed elements
     var x: Double, y: Double, w: Double, h: Double
     var depth: Int
 
     /// The best human-readable name for matching against a query.
     var name: String {
-        [title, label, value, identifier].compactMap { $0 }.first { !$0.isEmpty && !(subrole == "AXSecureTextField" && $0 == value) } ?? ""
+        [title, label, value, help, usefulIdentifier].compactMap { $0 }.first { !$0.isEmpty && !(subrole == "AXSecureTextField" && $0 == value) } ?? ""
+    }
+
+    /// Developer ids like "_NS:123" or UUIDs say nothing to a user or a planner.
+    var usefulIdentifier: String? {
+        guard let id = identifier, !id.hasPrefix("_NS:"), id.count <= 40,
+              id.range(of: "^[0-9A-Fa-f-]{16,}$", options: .regularExpression) == nil else { return nil }
+        return id
     }
 }
 
@@ -66,11 +74,15 @@ enum AX {
             guard let s = v as? String, !s.isEmpty else { return nil }
             return String(s.prefix(200))
         }
-        return AXNode(role: role, subrole: attr(el, kAXSubroleAttribute),
-                      title: nonEmpty(attr(el, kAXTitleAttribute)),
-                      label: nonEmpty(attr(el, kAXDescriptionAttribute)),
-                      value: value, identifier: nonEmpty(attr(el, kAXIdentifierAttribute)),
-                      x: pos.x, y: pos.y, w: size.width, h: size.height, depth: depth)
+        var node = AXNode(role: role, subrole: attr(el, kAXSubroleAttribute),
+                          title: nonEmpty(attr(el, kAXTitleAttribute)),
+                          label: nonEmpty(attr(el, kAXDescriptionAttribute)),
+                          value: value, identifier: nonEmpty(attr(el, kAXIdentifierAttribute)),
+                          x: pos.x, y: pos.y, w: size.width, h: size.height, depth: depth)
+        if node.title == nil, node.label == nil, node.value == nil {
+            node.help = nonEmpty(attr(el, kAXHelpAttribute))
+        }
+        return node
     }
 
     private static func nonEmpty(_ s: String?) -> String? { (s?.isEmpty ?? true) ? nil : s }

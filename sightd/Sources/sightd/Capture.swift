@@ -19,15 +19,15 @@ struct Frame {
 }
 
 enum Capture {
-    /// Captures the main display and crops to the frontmost window's frame when
-    /// `window` is true (the frame comes from the AX tree, so it is exact).
+    /// Captures the display that holds the frontmost window (any monitor; the main one
+    /// when there is no window) and crops to that window's frame when `window` is true.
+    /// The frame comes from the AX tree, so it is exact. Coordinates stay global points.
     static func screen(window: Bool, windowFrame: Box?, app: String, title: String?) async throws -> Frame {
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-        let mainID = CGMainDisplayID()
-        guard let display = content.displays.first(where: { $0.displayID == mainID }) ?? content.displays.first else {
-            throw SightError("no display (Screen Recording permission missing?)")
-        }
-        let scale = Double(NSScreen.main?.backingScaleFactor ?? 2)
+        guard !content.displays.isEmpty else { throw SightError("no display (Screen Recording permission missing?)") }
+        let display = pickDisplay(content.displays, for: windowFrame)
+        let bounds = CGDisplayBounds(display.displayID)   // global points, top-left origin
+        let scale = Double(NSScreen.screens.first { ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == display.displayID }?.backingScaleFactor ?? 2)
         let cfg = SCStreamConfiguration()
         cfg.width = Int(Double(display.width) * scale)
         cfg.height = Int(Double(display.height) * scale)
@@ -35,13 +35,33 @@ enum Capture {
         cfg.captureResolution = .best
         let filter = SCContentFilter(display: display, excludingWindows: [])
         let full = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
-        var frame = Frame(image: full, origin: (0, 0), scale: scale, app: app, windowTitle: title, isScreen: true)
-        if window, let wf = windowFrame, wf.w > 50, wf.h > 50,
-           let cropped = Imaging.crop(full, frame.toPixels(wf)) {
-            frame.image = cropped
-            frame.origin = (wf.x, wf.y)
+        var frame = Frame(image: full, origin: (Double(bounds.minX), Double(bounds.minY)), scale: scale,
+                          app: app, windowTitle: title, isScreen: true)
+        if window, let wf = windowFrame, wf.w > 50, wf.h > 50 {
+            // Only the part of the window on this display.
+            let x0 = max(wf.x, Double(bounds.minX)), y0 = max(wf.y, Double(bounds.minY))
+            let x1 = min(wf.x + wf.w, Double(bounds.maxX)), y1 = min(wf.y + wf.h, Double(bounds.maxY))
+            if x1 - x0 > 50, y1 - y0 > 50, let cropped = Imaging.crop(full, frame.toPixels(Box(x: x0, y: y0, w: x1 - x0, h: y1 - y0))) {
+                frame.image = cropped
+                frame.origin = (x0, y0)
+            }
         }
         return frame
+    }
+
+    /// The display covering most of the window; else the one under the pointer; else main.
+    static func pickDisplay(_ displays: [SCDisplay], for wf: Box?) -> SCDisplay {
+        if let wf, wf.w > 0, wf.h > 0 {
+            let r = CGRect(x: wf.x, y: wf.y, width: wf.w, height: wf.h)
+            let best = displays.max { a, b in
+                let ia = CGDisplayBounds(a.displayID).intersection(r), ib = CGDisplayBounds(b.displayID).intersection(r)
+                return (ia.isNull ? 0 : ia.width * ia.height) < (ib.isNull ? 0 : ib.width * ib.height)
+            }
+            if let best, !CGDisplayBounds(best.displayID).intersection(r).isNull { return best }
+        }
+        if let loc = CGEvent(source: nil)?.location,
+           let d = displays.first(where: { CGDisplayBounds($0.displayID).contains(loc) }) { return d }
+        return displays.first { $0.displayID == CGMainDisplayID() } ?? displays[0]
     }
 
     static func file(_ path: String) throws -> Frame {

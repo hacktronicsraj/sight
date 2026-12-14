@@ -22,6 +22,11 @@ enum Agent {
     - Text fields show their current contents after '=' in observe (e.g. the exact URL in the address bar); trust
       that over on-screen text, which comes from OCR and can misread characters.
     - Click by element id from the latest observe. If the thing is not listed, use `observe` with a filter, then `find`.
+    - Unlabeled buttons show as "(no label)". To use one: observe with icons=true (names them locally), or `find`
+      (falls back to a marked screenshot), or screenshot with marks=true and click the numbered id you see.
+    - icon(guess) names come from a small local model and can be wrong; if a wrong click would matter, confirm with
+      screenshot marks=true first.
+    - Use `drag` for drag-and-drop, sliders, selecting text or moving items; `hover` for menus that open on hover.
     - Use `ask` for questions about what is visible. Use `screenshot` only when text tools are not enough.
     - To pick a search result, read the titles (observe / ask) and choose the best match for the request.
 
@@ -30,6 +35,8 @@ enum Agent {
       Still set risky_reason on steps that send, post, buy, pay or delete (it is logged, and prompts if the user
       turns them back on). If a step is ever DENIED, do not retry it; stop and report.
     - Never type passwords, card numbers, or codes unless the user dictated them in this request.
+    - Logins, 2FA codes, password fields, admin/Touch ID prompts, captchas: call `handoff` with a short reason,
+      wait, then observe and carry on. Don't stop the task for these, and don't try to get around them.
     - Do only what was asked. Do not close or change unrelated windows or data.
 
     Stop when the request is done, or after 3 failed attempts at the same step.
@@ -134,6 +141,12 @@ enum Agent {
         case "scroll": return "Scrolling \(v("direction") ?? "down")"
         case "open": return "Opening " + [v("app"), v("url")].compactMap { $0 }.joined(separator: " ")
         case "wait_for": return "Waiting for \"\(v("text") ?? "")\""
+        case "drag":
+            let a = v("from_id").map { "#\($0)" } ?? v("from_query") ?? "(\(v("from_x") ?? ""),\(v("from_y") ?? ""))"
+            let b = v("to_id").map { "#\($0)" } ?? v("to_query") ?? "(\(v("to_x") ?? ""),\(v("to_y") ?? ""))"
+            return "Dragging \(a) to \(b)"
+        case "hover": return "Hovering over " + (v("id").map { "#\($0)" } ?? v("query") ?? "(\(v("x") ?? ""),\(v("y") ?? ""))")
+        case "handoff": return "Waiting for you: \(v("reason") ?? "")"
         case "steps":
             let list = (a["steps"] as? [[String: Any]]) ?? []
             return list.map { describe(tool: $0["tool"] as? String ?? "", input: $0) }.joined(separator: " → ")
