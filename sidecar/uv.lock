@@ -1832,11 +1832,17 @@ name = "sight-vlm"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
+    { name = "fastapi" },
     { name = "mlx-vlm" },
+    { name = "uvicorn" },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "mlx-vlm", specifier = ">=0.8.4" }]
+requires-dist = [
+    { name = "fastapi", specifier = ">=0.168.0" },
+    { name = "mlx-vlm", specifier = ">=0.8.4" },
+    { name = "uvicorn", specifier = ">=0.57.0" },
+]
 
 [[package]]
 name = "sounddevice"

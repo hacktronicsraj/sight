@@ -11,6 +11,7 @@ import time
 from dataclasses import dataclass, field
 
 from mlx_vlm import generate, load
+from mlx_vlm.vision_cache import VisionFeatureCache
 from mlx_vlm.prompt_utils import apply_chat_template
 from PIL import Image
 
@@ -37,6 +38,7 @@ class VLM:
     def __init__(self, model_id: str = MODEL_ID):
         self.model, self.processor = load(model_id)
         self.config = self.model.config
+        self.cache = VisionFeatureCache(max_size=8)
 
     def _run(self, image: str, prompt: str, system: str | None, max_tokens: int,
              thinking: bool) -> Result:
@@ -46,7 +48,7 @@ class VLM:
                                         num_images=1, enable_thinking=thinking)
         t0 = time.perf_counter()
         out = generate(self.model, self.processor, formatted, image=[image],
-                       max_tokens=max_tokens, **SAMPLING)
+                       max_tokens=max_tokens, vision_cache=self.cache, **SAMPLING)
         text = out.text
         if "</think>" in text:
             text = text.split("</think>", 1)[1]

@@ -4,7 +4,7 @@ Turns what is on the Mac screen (later: images, PDFs, camera) into structured vi
 context — text, UI elements, coordinates, meaning — 100% on-device. Other apps
 (Dr Watson, Vidura, ATLAS, Claude Code via MCP) call it.
 
-Decisions (2026-12-14): standalone local service; Mac screen is the first input;
+Decisions (2026-12-14, updated 2026-12-15): standalone local service; Mac screen is the first input;
 LFM3-VL-2B is the visual reasoner; Apple Intelligence raises accuracy; the user
 upgrades to macOS 27 (needed for Foundation Models image input).
 
@@ -49,10 +49,10 @@ HTTP on 127.0.0.1.
 4. **Overview → zoom.** Full Retina = ~5.5k image tokens, ~14 s. Half-size = ~1.4k
    tokens, ~3 s. Ask at half-size, then crop the region (AX window / saliency / LFM3
    box) at full resolution for detail.
-5. **Foundation Models (macOS 27).** `@Generable` router (typed route choice);
-   fuser that merges AX + OCR + LFM3 into the final JSON with guided generation;
-   independent image read as a second opinion — disagreement triggers a zoom retry
-   and lowers `confidence`.
+5. **Foundation Models (macOS 27).** Independent image read as a second opinion and a
+   guided-generation agreement judge — disagreement triggers a sharper LFM3 pass and
+   lowers `confidence`; fallback answerer over OCR text when LFM3 is offline.
+   (Planned router and coordinate tie-breaker were dropped after losing in eval; see below.)
 
 ## Phase 0 results (2026-12-14, M4 16 GB, macOS 15.5)
 
@@ -83,20 +83,37 @@ HTTP on 127.0.0.1.
 
 ## Phases
 
-- **0 — spike** ✅ model runs, OCR + AX probes (`sightd ax|ocr`), latency known.
-- **1 — sidecar API**: FastAPI on 127.0.0.1 (`/describe`, `/point`, `/boxes`), warm
-  model, vision-feature cache so several questions about one screenshot reuse the encode.
-- **2 — sightd core**: ScreenCaptureKit capture, `/context` endpoint returning AX + OCR
-  + downscaled image; rule-based router; snap + overview→zoom; JSON schema v1.
-- **3 — eval set**: ~50 labelled screenshots of the user's real apps (Chrome, T3 Code,
-  Finder, Mail, Slack…) with target boxes; metrics = point-in-box hit rate, text
-  exact-match, latency. Every accuracy change is measured against this.
-- **4 — macOS 27 + Foundation Models**: requires the OS upgrade + Xcode 27. Router,
-  fuser, second-opinion; gate with `#available(macOS 27, *)`.
-- **5 — clients**: MCP server for Claude Code / agents; Dr Watson hotkey ("what's
-  this?"); Vidura/ATLAS tool.
-- **later**: PDFs (Vision `RecognizeDocumentsRequest`), camera, OmniParser/YOLO only if
-  eval shows AX + LFM3 misses.
+- **0 — spike** ✅ 2026-12-14. Model runs, OCR + AX probes, latency known.
+- **1 — sidecar API** ✅ 2026-12-15. FastAPI on 127.0.0.1:7879, warm model, vision-feature
+  cache (2nd question on the same image: 5.4 s → 1.9 s).
+- **2 — sightd core** ✅ ScreenCaptureKit capture, AX + OCR snapshot, locate (AX → LFM3
+  overview → zoom → snap), ask, HTTP on 127.0.0.1:7878, MCP over stdio.
+- **3 — eval** ✅ `eval-capture` auto-labels targets from AX; `eval` (locate) and `ask-eval`
+  (hand-written Q&A). Results in README.
+- **4 — macOS 27 + Foundation Models** ✅ macOS 27.2.1, CLT 27.2 (no full Xcode: runtime
+  `DynamicGenerationSchema` instead of `@Generable`). Image attachments work.
+- **5 — clients**: MCP ready (`claude mcp add sight -- …/sightd mcp`); Dr Watson hotkey and
+  Vidura/ATLAS tool still to wire.
+- **later**: PDFs (Vision `RecognizeDocumentsRequest`), camera, more eval apps, icon-only
+  buttons without AX (the main remaining miss), MLX Swift LM to drop the Python sidecar.
+
+## What the evals changed (2026-12-15)
+
+- **AX first is the whole game for real apps**: 97.4% hit at ~4 ms vs 56% for LFM3 alone.
+  LFM3 matters for apps/regions without a useful AX tree (canvas, images, remote screens).
+- **Matching bugs found by eval**: role words inside names ("Copy *link*") were stripped;
+  exact-name matches now win outright; long chat text mentioning the query is down-weighted.
+- **Without AX**: zoom + snap + "exact OCR label beats the VLM point" raised LFM3 from 56.4%
+  to 64.1%. Single-glyph OCR is not trusted (Vision read a stylised 9 as 6).
+- **Apple model as coordinate tie-breaker lost** (51% vs 56%): ~3B text model is weak at
+  picking among boxes. Now opt-in (`SIGHT_APPLE_CHOOSE=1`).
+- **Apple model as router/text reader lost** for `ask` (7/12 vs 9/12): it routed "which
+  section is selected" to locate and guessed layout from OCR text alone. `ask` now uses LFM3
+  with an OCR-anchored prompt as the primary answer and Apple's model as an independent
+  image read + judge; disagreement triggers a sharper LFM3 pass and self-consistency.
+- **The Apple judge is unreliable on short answers** ("0" vs "0" judged as disagreeing), so
+  agreement is checked deterministically first; unresolved disagreement keeps the primary
+  answer at low confidence rather than a rewritten one.
 
 ## Run
 

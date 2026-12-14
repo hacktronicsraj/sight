@@ -2,6 +2,7 @@ import CoreGraphics
 import Foundation
 import ImageIO
 import Vision
+import CoreML
 
 /// One recognized text line. Box is in image pixels, top-left origin.
 struct TextLine: Codable {
@@ -26,7 +27,19 @@ enum OCR {
         req.recognitionLevel = .accurate
         req.usesLanguageCorrection = true
         req.recognitionLanguages = languages
-        try VNImageRequestHandler(cgImage: image).perform([req])
+        // The Neural Engine can transiently refuse work (e5rt errors) when another model
+        // is loading; retry, then fall back to the CPU path.
+        do {
+            try VNImageRequestHandler(cgImage: image).perform([req])
+        } catch {
+            Thread.sleep(forTimeInterval: 0.5)
+            do { try VNImageRequestHandler(cgImage: image).perform([req]) } catch {
+                if let cpu = MLComputeDevice.allComputeDevices.first(where: { if case .cpu = $0 { return true }; return false }) {
+                    req.setComputeDevice(cpu, for: .main)
+                }
+                try VNImageRequestHandler(cgImage: image).perform([req])
+            }
+        }
         let W = Double(image.width), H = Double(image.height)
         return (req.results ?? []).compactMap { obs in
             guard let top = obs.topCandidates(1).first else { return nil }

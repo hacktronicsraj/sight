@@ -1,41 +1,95 @@
 import AppKit
 import Foundation
 
-// Phase 0 probe CLI:
-//   sightd ax            -> JSON of the frontmost window's accessibility tree
-//   sightd ocr <image>   -> JSON of Vision OCR lines (pixel coords)
-//   sightd scale         -> backing scale factor of the main display
+// sightd — local visual context service.
+//
+//   sightd serve [port]               HTTP on 127.0.0.1 (default 7878)
+//   sightd mcp                        MCP server over stdio
+//   sightd context [--file img]       print structured context JSON
+//   sightd locate "<query>" [--file img] [--no-ax] [--no-apple]
+//   sightd ask "<question>" [--file img] [--no-apple]
+//   sightd eval-capture <dir> [count] / sightd eval <dir> [--quick]
+//   sightd status                     permissions + model availability
+//   sightd ax | ocr <image>           raw probes
 
-let enc = JSONEncoder()
-enc.outputFormatting = [.prettyPrinted, .sortedKeys]
-
-func emit<T: Encodable>(_ v: T) {
-    FileHandle.standardOutput.write(try! enc.encode(v))
-    print()
+setvbuf(stdout, nil, _IOLBF, 0)
+var args = Array(CommandLine.arguments.dropFirst())
+func flag(_ f: String) -> Bool {
+    if let i = args.firstIndex(of: f) { args.remove(at: i); return true }
+    return false
 }
+func option(_ f: String) -> String? {
+    guard let i = args.firstIndex(of: f), i + 1 < args.count else { return nil }
+    let v = args[i + 1]; args.removeSubrange(i...(i + 1)); return v
+}
+func emit<T: Encodable>(_ v: T) { print(String(decoding: try! encode(v, pretty: true), as: UTF8.self)) }
+func fail(_ s: String) -> Never { FileHandle.standardError.write(Data((s + "\n").utf8)); exit(1) }
 
-let args = CommandLine.arguments.dropFirst()
-switch args.first {
-case "ax":
-    guard AX.trusted else {
-        AX.promptForTrust()
-        FileHandle.standardError.write("Accessibility permission needed: grant it to your terminal app in System Settings > Privacy & Security > Accessibility, then rerun.\n".data(using: .utf8)!)
-        exit(2)
+let pipeline = Pipeline()
+let file = option("--file")
+let noAX = flag("--no-ax"), noApple = flag("--no-apple"), quick = flag("--quick"), full = flag("--full")
+let cmd = args.first ?? "help"
+
+do {
+    switch cmd {
+    case "serve":
+        let port = UInt16(args.dropFirst().first ?? "7878") ?? 7878
+        let server = Server(pipeline: pipeline, port: port)  // must stay alive for the process lifetime
+        try server.start()
+        FileHandle.standardError.write(Data("sightd listening on http://127.0.0.1:\(port)\n".utf8))
+        // Warm-up: the first Vision OCR call per binary compiles its Neural Engine model
+        // (can take ~30-50 s); pay that at startup instead of on the first request.
+        Task.detached {
+            let t0 = Date()
+            _ = try? await pipeline.snapshot(useAX: false)
+            FileHandle.standardError.write(Data("warm-up done in \(Int(Date().timeIntervalSince(t0)))s; apple model: \(pipeline.apple.status)\n".utf8))
+        }
+        while true { try await Task.sleep(nanoseconds: 1 << 40); _ = server }
+    case "mcp":
+        await MCP.run(pipeline: pipeline)
+    case "context":
+        var c = pipeline.context(try await pipeline.snapshot(file: file, useAX: !noAX))
+        if !full { c.text = Array(c.text.prefix(40)); c.elements = Array(c.elements.prefix(40)) }
+        emit(c)
+    case "locate":
+        guard args.count > 1 else { fail("usage: sightd locate \"<query>\"") }
+        var c = try await pipeline.locate(args[1], in: try await pipeline.snapshot(file: file, useAX: !noAX),
+                                          useAX: !noAX, useApple: !noApple)
+        c.text = []; c.elements = []
+        emit(c)
+    case "ask":
+        guard args.count > 1 else { fail("usage: sightd ask \"<question>\"") }
+        var c = try await pipeline.ask(args[1], in: try await pipeline.snapshot(file: file), useApple: !noApple)
+        c.text = []; c.elements = []
+        emit(c)
+    case "eval-capture":
+        guard args.count > 1 else { fail("usage: sightd eval-capture <dir> [count]") }
+        try await Eval.capture(dir: args[1], count: Int(args.dropFirst(2).first ?? "8") ?? 8, pipeline: pipeline)
+    case "eval":
+        guard args.count > 1 else { fail("usage: sightd eval <dir> [--quick]") }
+        try await Eval.run(dir: args[1], quick: quick, pipeline: pipeline)
+    case "ask-eval":
+        guard args.count > 1 else { fail("usage: sightd ask-eval <questions.json>") }
+        try await AskEval.run(file: args[1], pipeline: pipeline)
+    case "status":
+        if !AX.trusted { AX.promptForTrust() }
+        let screen = CGPreflightScreenCaptureAccess()
+        if !screen { CGRequestScreenCaptureAccess() }
+        print("accessibility:   \(AX.trusted ? "granted" : "MISSING (System Settings > Privacy & Security > Accessibility)")")
+        print("screen capture:  \(screen ? "granted" : "MISSING (System Settings > Privacy & Security > Screen Recording)")")
+        print("lfm3 sidecar:    \(await pipeline.vlm.healthy() ? "up" : "down (cd sidecar && uv run python server.py)")")
+        print("apple model:     \(pipeline.apple.status)")
+    case "ax":
+        let (app, nodes) = AX.frontmostWindow()
+        struct Out: Encodable { let app: String; let nodes: [AXNode] }
+        emit(Out(app: app, nodes: nodes))
+    case "ocr":
+        guard args.count > 1 else { fail("usage: sightd ocr <image>") }
+        emit(try OCR.recognize(try OCR.loadImage(args[1])))
+    default:
+        print("usage: sightd serve [port] | mcp | context | locate \"q\" | ask \"q\" | eval-capture <dir> [n] | eval <dir> | status | ax | ocr <img>")
+        print("flags: --file <img>  --no-ax  --no-apple  --full  --quick")
     }
-    let t0 = Date()
-    let (app, nodes) = AX.frontmostWindow()
-    struct Out: Encodable { let app: String; let ms: Int; let nodes: [AXNode] }
-    emit(Out(app: app, ms: Int(Date().timeIntervalSince(t0) * 1000), nodes: nodes))
-case "ocr":
-    guard let path = args.dropFirst().first else { print("usage: sightd ocr <image>"); exit(1) }
-    let img = try OCR.loadImage(path)
-    let t0 = Date()
-    let lines = try OCR.recognize(img)
-    struct Out: Encodable { let width: Int; let height: Int; let ms: Int; let lines: [TextLine] }
-    emit(Out(width: img.width, height: img.height, ms: Int(Date().timeIntervalSince(t0) * 1000), lines: lines))
-case "scale":
-    print(NSScreen.main?.backingScaleFactor ?? 1)
-default:
-    print("usage: sightd ax | ocr <image> | scale")
-    exit(1)
+} catch {
+    fail("error: \(error)")
 }
