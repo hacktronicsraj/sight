@@ -70,6 +70,17 @@ do {
     case "eval":
         guard args.count > 1 else { fail("usage: sightd eval <dir> [--quick]") }
         try await Eval.run(dir: args[1], quick: quick, pipeline: pipeline)
+    case "remote":   // phone remote: live screen + touch + voice tasks over a token WebSocket
+        let remote = Remote()
+        try remote.start()
+        if flag("--managed") {
+            // Started by Dr Watson: exit once it's gone (we'd be reparented to launchd).
+            let parent = getppid()
+            Task.detached { while true { try? await Task.sleep(nanoseconds: 2_000_000_000); if getppid() != parent { exit(0) } } }
+        }
+        while true { try await Task.sleep(nanoseconds: 3_600_000_000_000); _ = remote }
+    case "remote-token":
+        print(Remote.loadOrCreateToken())
     case "agent":
         guard args.count > 1 else { fail("usage: sightd agent \"<task>\" [--json] [--model m]") }
         let code = try await Agent.run(task: args[1...].joined(separator: " "), json: jsonOut, model: modelOpt)

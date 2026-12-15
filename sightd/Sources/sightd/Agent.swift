@@ -44,8 +44,7 @@ enum Agent {
     """
 
     static func run(task: String, json: Bool, model: String?) async throws -> Int32 {
-        let me = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL.path
-        let selfPath = me.hasPrefix("/") ? me : FileManager.default.currentDirectoryPath + "/" + me
+        let selfPath = selfPath()
         let mcp: [String: Any] = ["mcpServers": ["sight": ["command": selfPath, "args": ["mcp"]]]]
         let mcpJSON = String(decoding: try JSONSerialization.data(withJSONObject: mcp), as: UTF8.self)
 
@@ -164,6 +163,12 @@ enum Agent {
             print("\(mark) \(text)")
         }
         fflush(stdout)
+    }
+
+    /// Absolute path of this sightd binary.
+    static func selfPath() -> String {
+        let me = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL.path
+        return me.hasPrefix("/") ? me : FileManager.default.currentDirectoryPath + "/" + me
     }
 
     static func claudePath() -> String {
