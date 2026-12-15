@@ -44,6 +44,9 @@ def main():
             formatted = (r["formattedText"] or "").strip()
             asr = (r["asrText"] or "").strip()
             text, src = (edited, "edited") if edited else (formatted, "formatted") if formatted else (asr, "asr")
+            if not text:          # silence / accidental press: nothing to learn from
+                wav.unlink(missing_ok=True)
+                continue
             m.write(json.dumps({"id": rid, "audio": wav.name, "text": text, "label_source": src, "asr": asr,
                                 "formatted": formatted, "edited": edited or None, "app": r["app"],
                                 "duration": r["duration"], "language": r["language"] if "language" in want else None,
