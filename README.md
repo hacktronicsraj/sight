@@ -119,6 +119,26 @@ Measured with a warm session (2026-12-15, same tasks as before):
 | "Show me where week view is" (annotate, no click) | — | 5.2 s |
 | Steer mid-task (jazz → rain sounds) | — | 13 s total |
 
+## Training data (recorded locally)
+
+Every agent request is recorded under `~/Library/Application Support/sight/datasets/agent/`:
+- `run.jsonl`: the conversation (task, steers, Claude's text, tool calls and results, outcome)
+- `tools.jsonl`: each tool call with its args, result, timing and the screen frame before and after it
+- `frames/*.jpg`
+- `index.jsonl`: one line per request, with outcome, seconds, steers, Esc stops and tool errors
+
+No frames are saved while a password field, Secure Input or an authentication prompt is up.
+`SIGHT_RECORD=0` turns recording off. The size cap is `SIGHT_RECORD_MAX_GB` (default 10).
+
+Voice:
+- `scripts/export_wispr.py` (LaunchAgent `local.sight.wispr-export`, every 6 h) copies Wispr
+  Flow's local history, read-only, into `datasets/voice/wispr/`: 16 kHz WAV, plus Wispr's raw
+  ASR, its formatted text and your edits. It also adds Wispr's dictionary to `vocabulary.txt`.
+- Dr Watson records clips from Sight's own recognizer into `datasets/voice/YYYY-MM/`.
+
+`python3 scripts/dataset_report.py` shows where the agent struggles: failures, steers,
+stops, the slowest tasks and the most common tool errors.
+
 ## Phone remote
 
 `sightd remote` serves port 7880 (Dr Watson keeps `sightd remote --managed` running). Over

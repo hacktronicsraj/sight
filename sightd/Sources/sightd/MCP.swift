@@ -57,6 +57,7 @@ enum MCP {
 
     static func run(pipeline: Pipeline) async {
         let op = Operator(pipeline: pipeline)
+        let recorder = ToolRecorder()
         // Keep the overlay (and its Esc / pause-on-input watch) alive while this session lives.
         Task.detached { while true { Overlay.alive(); try? await Task.sleep(nanoseconds: 60_000_000_000) } }
         while let line = readLine(strippingNewline: true) {
@@ -79,7 +80,11 @@ enum MCP {
                 let a = params["arguments"] as? [String: Any] ?? [:]
                 let r: Operator.Result
                 op.callStartMs = Signals.nowMs()
+                let frame = recorder.frameName(op)
+                let started = Date()
                 do { r = try await call(name, a, op) } catch { r = .init(text: "error: \(error)", isError: true) }
+                recorder.record(tool: name, args: a, result: r, ms: Int(Date().timeIntervalSince(started) * 1000),
+                                frame: frame, frameAfter: recorder.frameName(op))
                 var content: [[String: Any]] = [["type": "text", "text": r.text]]
                 if let img = r.imagePNGBase64 { content.append(["type": "image", "data": img, "mimeType": "image/png"]) }
                 result = ["content": content, "isError": r.isError]

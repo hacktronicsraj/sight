@@ -188,6 +188,10 @@ final class Operator {
 
     // MARK: live screen
 
+    /// The last screen image the planner was given (for the recorder).
+    private(set) var lastImage: CGImage?
+    private(set) var lastImageAt = Date.distantPast
+
     private var prefetch: Task<Pipeline.Snapshot, Error>?
     private var prefetchStarted = Date.distantPast
 
@@ -202,11 +206,16 @@ final class Operator {
 
     /// The prefetched snapshot if the screen hasn't changed since it was taken; else a new one.
     private func freshSnapshot() async throws -> Pipeline.Snapshot {
+        var snap: Pipeline.Snapshot?
         if let t = prefetch {
             prefetch = nil
-            if let s = try? await t.value, LiveScreen.shared.running, LiveScreen.shared.lastChange < prefetchStarted { return s }
+            if let s = try? await t.value, LiveScreen.shared.running, LiveScreen.shared.lastChange < prefetchStarted { snap = s }
         }
-        return try await pipeline.snapshot()
+        let s: Pipeline.Snapshot
+        if let snap { s = snap } else { s = try await pipeline.snapshot() }
+        lastImage = s.frame.image
+        lastImageAt = Date()
+        return s
     }
 
     /// Wait for the app to react (screen settles), then prefetch. Returns a note for the planner.

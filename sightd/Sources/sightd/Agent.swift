@@ -143,12 +143,29 @@ enum Agent {
         private var lastSay = ""
         private var lastStatus: Int32 = 0
         private var idleWaiters: [CheckedContinuation<Int32, Never>] = []
+        /// Training-data recording (see Recorder); nil when off.
+        private var runDir: URL?
+        private var turnTask = ""
+        private var turnSteers: [String] = []
+        private var turnTools = 0
+        private var turnErrors = 0
+        private var userStopped = false
+
+        private func record(_ o: [String: Any]) {
+            guard let runDir else { return }
+            var o = o
+            o["turn"] = turn
+            Recorder.append(o, to: runDir.appendingPathComponent("run.jsonl"))
+        }
 
         var idleSeconds: Double { lock.lock(); defer { lock.unlock() }; return busy ? 0 : Date().timeIntervalSince(lastActivity) }
 
         init(json: Bool, model: String?) throws {
             self.json = json
-            let mcp: [String: Any] = ["mcpServers": ["sight": ["command": Agent.selfPath(), "args": ["mcp"]]]]
+            runDir = Recorder.newRunDir()
+            var server: [String: Any] = ["command": Agent.selfPath(), "args": ["mcp"]]
+            if let runDir { server["env"] = ["SIGHT_TRACE_DIR": runDir.path] }
+            let mcp: [String: Any] = ["mcpServers": ["sight": server]]
             let mcpJSON = String(decoding: try JSONSerialization.data(withJSONObject: mcp), as: UTF8.self)
             // Empty working dir so no project CLAUDE.md or settings are picked up.
             let work = FileManager.default.homeDirectoryForCurrentUser
@@ -172,7 +189,16 @@ enum Agent {
             p.terminationHandler = { [weak self] proc in self?.ended(proc.terminationStatus) }
             try p.run()
             Overlay.ensureRunning()
-            Signals.onStop { [weak self] in self?.cancel() }
+            Signals.onStop { [weak self] in
+                self?.lock.lock(); self?.userStopped = true; self?.lock.unlock()
+                self?.record(["kind": "user_stop", "how": "esc-esc or stop"])
+                self?.cancel()
+            }
+            if let runDir {
+                Recorder.append(["kind": "session", "model": model ?? ProcessInfo.processInfo.environment["SIGHT_MODEL"] ?? "default",
+                                 "speed": Operator.speed, "host": Host.current().localizedName ?? ""],
+                                to: runDir.appendingPathComponent("run.jsonl"))
+            }
             Task.detached { [weak self] in
                 for try await line in out.fileHandleForReading.bytes.lines { self?.handle(line) }
             }
@@ -188,9 +214,15 @@ enum Agent {
             lock.lock()
             let steering = busy
             busy = true
-            if !steering { turnStart = Date(); cancelling = false; lastSay = ""; turn += 1 }
+            if !steering {
+                turnStart = Date(); cancelling = false; lastSay = ""; turn += 1
+                turnTask = text; turnSteers = []; turnTools = 0; turnErrors = 0; userStopped = false
+            } else {
+                turnSteers.append(text)
+            }
             lastActivity = Date()
             lock.unlock()
+            record(["kind": steering ? "steer" : "task", "text": text])
             emit(json, steering ? "steer" : "start", text)
             if !steering { Overlay.status("Working on: \(text.prefix(60))") }
             write(["type": "user", "message": ["role": "user", "content": text]])
@@ -202,6 +234,7 @@ enum Agent {
             cancelling = true
             let thisTurn = turn
             lock.unlock()
+            record(["kind": "cancel"])
             write(["type": "control_request", "request_id": "cancel-\(Int(Date().timeIntervalSince1970 * 1000))",
                    "request": ["subtype": "interrupt"]])
             // If Claude doesn't close the turn quickly, report it stopped anyway.
@@ -232,7 +265,12 @@ enum Agent {
             lastActivity = Date(); lastStatus = status
             let secs = Int(Date().timeIntervalSince(turnStart))
             let waiters = idleWaiters; idleWaiters = []
+            let summary: [String: Any] = ["turn": turn, "task": turnTask, "steers": turnSteers, "outcome": event,
+                                          "final": text == "Done." && !lastSay.isEmpty ? lastSay : text, "seconds": secs, "tool_calls": turnTools, "tool_errors": turnErrors,
+                                          "user_stopped": userStopped, "run": runDir?.lastPathComponent ?? ""]
             lock.unlock()
+            record(["kind": "outcome", "event": event, "text": text, "seconds": secs])
+            if runDir != nil { Recorder.append(summary, to: Recorder.root.appendingPathComponent("index.jsonl")) }
             emit(json, event, text + (json ? "" : " (\(secs)s)"))
             switch event {
             case "done": Overlay.status(String(text.prefix(80)), style: "done", seconds: 3)
@@ -255,12 +293,23 @@ enum Agent {
                     if c["type"] as? String == "tool_use" {
                         let d = Agent.describe(tool: c["name"] as? String ?? "", input: c["input"] as? [String: Any] ?? [:])
                         emit(json, "step", d)
+                        lock.lock(); turnTools += 1; lock.unlock()
+                        record(["kind": "tool_use", "id": c["id"] ?? "", "name": c["name"] ?? "", "input": c["input"] ?? [:]])
                     } else if c["type"] as? String == "text", let t = c["text"] as? String, !t.isEmpty {
                         emit(json, "say", t); lock.lock(); lastSay = t; lock.unlock()
+                        record(["kind": "assistant_text", "text": t])
                     }
                 }
             case "user":
                 let content = ((obj["message"] as? [String: Any])?["content"] as? [[String: Any]]) ?? []
+                for c in content where c["type"] as? String == "tool_result" {
+                    let parts = (c["content"] as? [[String: Any]]) ?? []
+                    let text = parts.compactMap { $0["text"] as? String }.joined(separator: "\n") + ((c["content"] as? String) ?? "")
+                    let isErr = c["is_error"] as? Bool ?? false
+                    if isErr { lock.lock(); turnErrors += 1; lock.unlock() }
+                    record(["kind": "tool_result", "id": c["tool_use_id"] ?? "", "error": isErr, "text": String(text.prefix(20000)),
+                            "had_image": parts.contains { $0["type"] as? String == "image" }])
+                }
                 for c in content where c["type"] as? String == "tool_result" && (c["is_error"] as? Bool ?? false) {
                     let text = ((c["content"] as? [[String: Any]])?.first?["text"] as? String) ?? (c["content"] as? String) ?? ""
                     emit(json, "warn", String(text.prefix(200)))
