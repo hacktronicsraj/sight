@@ -174,7 +174,7 @@ enum Agent {
             var args = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
                         "--tools", "", "--strict-mcp-config", "--mcp-config", mcpJSON,
                         "--allowedTools", "mcp__sight", "--setting-sources", "",
-                        "--append-system-prompt", Agent.systemPrompt]
+                        "--append-system-prompt", Agent.systemPrompt + Agent.vocabularyNote()]
             if let model = model ?? ProcessInfo.processInfo.environment["SIGHT_MODEL"] { args += ["--model", model] }
             p.executableURL = URL(fileURLWithPath: Agent.claudePath())
             p.arguments = args
@@ -375,6 +375,23 @@ enum Agent {
             print("\(mark) \(text)")
         }
         fflush(stdout)
+    }
+
+    /// The user's own words (names, work terms) from ~/Library/Application Support/sight/vocabulary.txt
+    /// (Wispr's dictionary is merged in by scripts/export_wispr.py). Speech-to-text often mangles
+    /// these; Claude maps sound-alikes back to them.
+    static func vocabularyNote() -> String {
+        let url = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/sight/vocabulary.txt")
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return "" }
+        let words = text.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty && !$0.hasPrefix("#") }.prefix(300)
+        guard !words.isEmpty else { return "" }
+        return """
+
+        Words, names and terms this user often says. Speech-to-text often gets them wrong; when a request has a
+        sound-alike (e.g. "senato" for "send to", "get up" for "GitHub"), read it as the user's word:
+        \(words.joined(separator: ", "))
+        """
     }
 
     /// Absolute path of this sightd binary.

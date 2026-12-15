@@ -59,7 +59,9 @@ def main():
         pass
     VOCAB.parent.mkdir(parents=True, exist_ok=True)
     have = set(VOCAB.read_text().splitlines()) if VOCAB.exists() else set()
-    new = [w for w in words if w not in have]
+    # Skip Wispr's built-in starter entries and anything that looks like an email (it goes into prompts).
+    starter = {"Wispr Flow", "btw", "my Flow referral", "my email address", "organize thoughts prompt"}
+    new = [w for w in words if w not in have and w not in starter and "@" not in w]
     if new:
         with VOCAB.open("a") as v:
             v.write("\n".join(new) + "\n")
