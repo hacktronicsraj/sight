@@ -15,7 +15,7 @@ import UniformTypeIdentifiers
 ///   client → server: text JSON, coordinates normalised 0…1 over the display
 ///     {"t":"tap","x","y","button"?,"count"?}  {"t":"scroll","x","y","dx","dy"}
 ///     {"t":"drag","x0","y0","x1","y1"}  {"t":"text","text"}  {"t":"key","combo"}
-///     {"t":"task","text"}  {"t":"cancel"}  {"t":"quality","fps","width"}
+///     {"t":"task","text"} (steers a running task)  {"t":"cancel"}  {"t":"reset"}  {"t":"quality","fps","width"}
 final class Remote: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     static let port: UInt16 = UInt16(ProcessInfo.processInfo.environment["SIGHT_REMOTE_PORT"] ?? "") ?? 7880
     static let tokenURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config/sight/remote-token")
@@ -28,6 +28,7 @@ final class Remote: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Senda
     private var fps = 8.0
     private var maxWidth = 1024
     private var agent: Process?
+    private var agentIn: FileHandle?
     private let token: String
     private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
 
@@ -142,7 +143,10 @@ final class Remote: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Senda
     private func num(_ v: Any?) -> Double? { (v as? Double) ?? (v as? Int).map(Double.init) ?? (v as? NSNumber)?.doubleValue }
 
     private func handle(_ o: [String: Any], from client: Client) {
-        switch o["t"] as? String {
+        let kind = o["t"] as? String ?? ""
+        // Touch input from the phone is the user taking over: a running agent pauses for it.
+        if ["tap", "move", "scroll", "drag", "text", "key"].contains(kind) { Signals.markHuman() }
+        switch kind {
         case "tap":
             if let p = point(o) {
                 Actions.click(x: p.0, y: p.1, button: (o["button"] as? String) ?? "left", count: Int(num(o["count"]) ?? 1))
@@ -165,7 +169,9 @@ final class Remote: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Senda
         case "task":
             if let t = o["text"] as? String { runAgent(t) }
         case "cancel":
-            agent?.terminate()
+            writeAgent(["t": "cancel"])
+        case "reset":
+            writeAgent(["t": "reset"])
         case "quality":
             if let f = num(o["fps"]) { fps = max(1, min(f, 20)) }
             if let w = num(o["width"]) { maxWidth = Int(max(480, min(w, 2560))) }
@@ -176,15 +182,25 @@ final class Remote: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Senda
 
     // MARK: agent
 
+    /// One persistent agent session shared by all phone clients: follow-ups remember earlier
+    /// requests, a task sent while one runs steers it, cancel interrupts without losing the session.
     private func runAgent(_ task: String) {
-        if let a = agent, a.isRunning {
-            broadcast(["t": "agent", "event": "warn", "text": "Sight is already doing something; cancel it first."])
-            return
-        }
+        if agent?.isRunning != true { startAgent() }
+        writeAgent(["t": "task", "text": task])
+    }
+
+    private func writeAgent(_ obj: [String: Any]) {
+        guard agent?.isRunning == true, var d = try? JSONSerialization.data(withJSONObject: obj) else { return }
+        d.append(0x0A)
+        try? agentIn?.write(contentsOf: d)
+    }
+
+    private func startAgent() {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: Agent.selfPath())
-        p.arguments = ["agent", "--json", task]
-        p.standardInput = FileHandle.nullDevice
+        p.arguments = ["agent", "--session", "--json"]
+        let inp = Pipe()
+        p.standardInput = inp
         p.standardError = FileHandle.nullDevice
         let out = Pipe()
         p.standardOutput = out
@@ -196,13 +212,14 @@ final class Remote: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Senda
                 buf.append(chunk)
                 while let nl = buf.firstIndex(of: 0x0A) {
                     let line = buf[buf.startIndex..<nl]; buf.removeSubrange(buf.startIndex...nl)
-                    if let ev = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any] {
-                        self?.broadcast(["t": "agent", "event": ev["event"] ?? "", "text": ev["text"] ?? ""])
+                    if let ev = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any],
+                       let e = ev["event"] as? String, e != "ready" {
+                        self?.broadcast(["t": "agent", "event": e, "text": ev["text"] ?? ""])
                     }
                 }
             }
         }
-        do { try p.run(); agent = p } catch {
+        do { try p.run(); agent = p; agentIn = inp.fileHandleForWriting } catch {
             broadcast(["t": "agent", "event": "error", "text": "Couldn't start the agent: \(error.localizedDescription)"])
         }
     }

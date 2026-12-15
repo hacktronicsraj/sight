@@ -1,18 +1,28 @@
 import Foundation
 
-/// `sightd agent "<task>" [--json]` — runs Claude Code headless as the planner, with only
-/// Sight's MCP tools. Claude decides; Sight looks and acts locally. Uses the person's Claude
-/// subscription (no API key). Prints progress lines (or JSON lines with --json).
+/// `sightd agent "<task>" [--json]` or `sightd agent --session [--json]` — runs Claude Code headless
+/// as the planner, with only Sight's MCP tools. Claude decides; Sight looks and acts locally. Uses the
+/// person's Claude subscription (no API key). Prints progress lines (or JSON lines with --json):
+/// events ready, start, steer, step, say, warn, done, error, cancelled, reset, ended.
 enum Agent {
     static let systemPrompt = """
-    You operate the user's Mac to carry out one spoken request, end to end, using only the sight tools.
-    The request was dictated by voice and may contain transcription mistakes; interpret it sensibly.
+    You operate the user's Mac with the sight tools, carrying out what they ask by voice or text.
+    This is a running session: requests arrive one after another, and later ones may refer to earlier ones
+    ("do the same for Priya", "undo that", "now play the next one"). Requests are often dictated and may contain
+    transcription mistakes; interpret them sensibly.
+    A new user message can arrive while you are still working. It comes from the user and wins: follow it, even if it
+    changes or cancels what you were doing.
 
     How to work:
     - Loop: observe → act → check the result (observe, wait_for, or ask) → next step.
     - Be fast: every tool call is a round trip. When you know several next actions, send them together with
       `steps` (e.g. click the buttons 7, ×, 8, = in one call; or open → wait_for → type). `steps` ends with a fresh
       observe, so you rarely need a separate observe. Don't re-observe just to confirm something `steps` already showed.
+    - Plan in chunks, the way a person works without stopping to think between every click: put the whole known
+      sequence in one `steps` call and give the steps that matter an `expect` (what should be true after it). Sight's
+      live screen waits for each app to react, and its local model checks every expect, stopping the batch only if
+      something is off — so a long batch is safe and much faster than one tool call per action.
+    - Results say "(no visible change)" when an action changed nothing on screen: it probably missed; look again.
     - Take shortcuts. Open apps and URLs directly with `open` instead of clicking through menus.
       URLs can carry the work: YouTube search https://www.youtube.com/results?search_query=WORDS ;
       YouTube timestamp: add &t=SECONDS to a watch URL (12:34 → t=754) ; Google https://www.google.com/search?q=WORDS ;
@@ -30,76 +40,223 @@ enum Agent {
     - Use `ask` for questions about what is visible. Use `screenshot` only when text tools are not enough.
     - To pick a search result, read the titles (observe / ask) and choose the best match for the request.
 
+    Show, don't do, when asked: if the user asks how to do something, where something is, or to show / point out /
+    teach ("show me how to…", "where is…", "how do I…"), don't do it for them. Use `annotate` to circle the next thing
+    to click with a one-line instruction, wait_for or observe until they've done it, then annotate the next step.
+    Clear the annotations when finished. If they then say "just do it", do it.
+
+    The user is in control: the user can stop you (Esc twice) or take over by using the mouse or keyboard. If a tool
+    says STOPPED or that the user took over, stop at once and say in one sentence where you stopped.
+
     Safety:
     - The user has pre-approved clicks, typing and key presses; don't ask for confirmation, just do the task.
-      Still set risky_reason on steps that send, post, buy, pay or delete (it is logged, and prompts if the user
-      turns them back on). If a step is ever DENIED, do not retry it; stop and report.
+      Set risky_reason on steps that send, post, buy, pay or delete: they get a short on-screen countdown the user can
+      cancel. If a step is ever DENIED, do not retry it; stop and report.
     - Never type passwords, card numbers, or codes unless the user dictated them in this request.
     - Logins, 2FA codes, password fields, admin/Touch ID prompts, captchas: call `handoff` with a short reason,
       wait, then observe and carry on. Don't stop the task for these, and don't try to get around them.
     - Do only what was asked. Do not close or change unrelated windows or data.
 
     Stop when the request is done, or after 3 failed attempts at the same step.
-    End with one or two short sentences for the user saying what you did or what blocked you. Plain text only: no markdown, no bullet lists; it is shown in a small notch panel.
+    End each request with one or two short sentences for the user saying what you did or what blocked you.
+    Plain text only: no markdown, no bullet lists; it is shown in a small notch panel and on the phone.
     """
 
+    /// One-shot: `sightd agent "<task>"`. Runs a session for a single request.
     static func run(task: String, json: Bool, model: String?) async throws -> Int32 {
-        let selfPath = selfPath()
-        let mcp: [String: Any] = ["mcpServers": ["sight": ["command": selfPath, "args": ["mcp"]]]]
-        let mcpJSON = String(decoding: try JSONSerialization.data(withJSONObject: mcp), as: UTF8.self)
-
-        // Empty working dir so no project CLAUDE.md or settings are picked up.
-        let work = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/sight/agent", isDirectory: true)
-        try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
-
-        var args = ["-p", task, "--output-format", "stream-json", "--verbose",
-                    "--tools", "", "--strict-mcp-config", "--mcp-config", mcpJSON,
-                    "--allowedTools", "mcp__sight", "--setting-sources", "",
-                    "--append-system-prompt", systemPrompt]
-        if let model = model ?? ProcessInfo.processInfo.environment["SIGHT_MODEL"] { args += ["--model", model] }
-
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: claudePath())
-        p.arguments = args
-        p.currentDirectoryURL = work
-        var env = ProcessInfo.processInfo.environment
-        env["SIGHT_AGENT"] = "1"
-        p.environment = env
-        let out = Pipe()
-        p.standardOutput = out
-        p.standardError = FileHandle.standardError
-        p.standardInput = FileHandle.nullDevice
-
-        // Ctrl-C / SIGTERM from the caller (Dr Watson's Esc) stops Claude too.
+        let session = try Session(json: json, model: model)
         for sig in [SIGINT, SIGTERM] {
             signal(sig, SIG_IGN)
             let src = DispatchSource.makeSignalSource(signal: sig, queue: .main)
-            src.setEventHandler {
-                p.terminate()
-                emit(json, "cancelled", "Stopped.")
-                exit(130)
-            }
+            src.setEventHandler { session.terminate(); emit(json, "cancelled", "Stopped."); exit(130) }
             src.resume()
             signalSources.append(src)
         }
+        session.send(task)
+        let code = await session.waitForIdle()
+        session.terminate()
+        return code
+    }
 
-        try p.run()
-        let started = Date()
-        emit(json, "start", task)
-        var finalText = ""
-        var lastSay = ""
-        var failed = false
-        for try await line in out.fileHandleForReading.bytes.lines {
-            guard let obj = (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any] else { continue }
+    /// Long-lived: `sightd agent --session [--json]`. One warm Claude process; reads JSON lines on stdin:
+    ///   {"t":"task","text":"…"}  new request, or steers the running one
+    ///   {"t":"cancel"}           interrupt the running request (the session stays)
+    ///   {"t":"reset"}            forget the conversation (fresh Claude process)
+    /// A plain text line counts as a task. Exits when stdin closes, or after SIGHT_SESSION_IDLE seconds
+    /// (default 900) without a request — the next request then starts a fresh conversation.
+    static func serve(json: Bool, model: String?) async throws -> Int32 {
+        var session = try Session(json: json, model: model)
+        for sig in [SIGINT, SIGTERM] {
+            signal(sig, SIG_IGN)
+            let src = DispatchSource.makeSignalSource(signal: sig, queue: .main)
+            src.setEventHandler { session.terminate(); exit(0) }
+            src.resume()
+            signalSources.append(src)
+        }
+        let idle = Double(ProcessInfo.processInfo.environment["SIGHT_SESSION_IDLE"] ?? "") ?? 900
+        let watchdog = Task.detached {
+            while true {
+                try? await Task.sleep(nanoseconds: 15_000_000_000)
+                if session.idleSeconds > idle { session.terminate(); emit(json, "ended", "Session ended after \(Int(idle / 60)) idle minutes."); exit(0) }
+            }
+        }
+        emit(json, "ready", "")
+        // Blocking reads on their own thread (async FileHandle bytes on a pipe can stall).
+        let lines = AsyncStream<String> { cont in
+            Thread.detachNewThread {
+                while let l = readLine(strippingNewline: true) { cont.yield(l) }
+                cont.finish()
+            }
+        }
+        for await line in lines {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.isEmpty else { continue }
+            let obj = (try? JSONSerialization.jsonObject(with: Data(trimmed.utf8))) as? [String: Any]
+            switch obj?["t"] as? String ?? (obj == nil ? "task" : "") {
+            case "task": session.send((obj?["text"] as? String) ?? trimmed)
+            case "cancel": session.cancel()
+            case "reset":
+                session.terminate()
+                session = try Session(json: json, model: model)
+                emit(json, "reset", "New conversation.")
+            default: break
+            }
+        }
+        watchdog.cancel()
+        session.terminate()
+        return 0
+    }
+
+    /// A warm `claude -p --input-format stream-json` process with only Sight's tools.
+    final class Session: @unchecked Sendable {
+        private let p = Process()
+        private let stdin = Pipe()
+        private let json: Bool
+        private let lock = NSLock()
+        private var busy = false
+        private var turn = 0
+        /// Results still owed by interrupted turns we already closed; ignore them when they arrive.
+        private var staleResults = 0
+        private var cancelling = false
+        private var turnStart = Date()
+        private var lastActivity = Date()
+        private var lastSay = ""
+        private var lastStatus: Int32 = 0
+        private var idleWaiters: [CheckedContinuation<Int32, Never>] = []
+
+        var idleSeconds: Double { lock.lock(); defer { lock.unlock() }; return busy ? 0 : Date().timeIntervalSince(lastActivity) }
+
+        init(json: Bool, model: String?) throws {
+            self.json = json
+            let mcp: [String: Any] = ["mcpServers": ["sight": ["command": Agent.selfPath(), "args": ["mcp"]]]]
+            let mcpJSON = String(decoding: try JSONSerialization.data(withJSONObject: mcp), as: UTF8.self)
+            // Empty working dir so no project CLAUDE.md or settings are picked up.
+            let work = FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent("Library/Application Support/sight/agent", isDirectory: true)
+            try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+            var args = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+                        "--tools", "", "--strict-mcp-config", "--mcp-config", mcpJSON,
+                        "--allowedTools", "mcp__sight", "--setting-sources", "",
+                        "--append-system-prompt", Agent.systemPrompt]
+            if let model = model ?? ProcessInfo.processInfo.environment["SIGHT_MODEL"] { args += ["--model", model] }
+            p.executableURL = URL(fileURLWithPath: Agent.claudePath())
+            p.arguments = args
+            p.currentDirectoryURL = work
+            var env = ProcessInfo.processInfo.environment
+            env["SIGHT_AGENT"] = "1"
+            p.environment = env
+            let out = Pipe()
+            p.standardOutput = out
+            p.standardError = FileHandle.standardError
+            p.standardInput = stdin
+            p.terminationHandler = { [weak self] proc in self?.ended(proc.terminationStatus) }
+            try p.run()
+            Overlay.ensureRunning()
+            Signals.onStop { [weak self] in self?.cancel() }
+            Task.detached { [weak self] in
+                for try await line in out.fileHandleForReading.bytes.lines { self?.handle(line) }
+            }
+        }
+
+        private func write(_ obj: [String: Any]) {
+            guard var d = try? JSONSerialization.data(withJSONObject: obj) else { return }
+            d.append(0x0A)
+            try? stdin.fileHandleForWriting.write(contentsOf: d)
+        }
+
+        func send(_ text: String) {
+            lock.lock()
+            let steering = busy
+            busy = true
+            if !steering { turnStart = Date(); cancelling = false; lastSay = ""; turn += 1 }
+            lastActivity = Date()
+            lock.unlock()
+            emit(json, steering ? "steer" : "start", text)
+            if !steering { Overlay.status("Working on: \(text.prefix(60))") }
+            write(["type": "user", "message": ["role": "user", "content": text]])
+        }
+
+        func cancel() {
+            lock.lock()
+            guard busy, !cancelling else { lock.unlock(); return }
+            cancelling = true
+            let thisTurn = turn
+            lock.unlock()
+            write(["type": "control_request", "request_id": "cancel-\(Int(Date().timeIntervalSince1970 * 1000))",
+                   "request": ["subtype": "interrupt"]])
+            // If Claude doesn't close the turn quickly, report it stopped anyway.
+            DispatchQueue.global().asyncAfter(deadline: .now() + 4) { [weak self] in
+                self?.finishTurn(event: "cancelled", text: "Stopped.", status: 130, onlyTurn: thisTurn)
+            }
+        }
+
+        func terminate() {
+            if p.isRunning { p.terminate() }
+        }
+
+        /// Waits until the current request finishes; returns its exit status.
+        func waitForIdle() async -> Int32 {
+            await withCheckedContinuation { c in
+                lock.lock()
+                if !busy { lock.unlock(); c.resume(returning: lastStatus); return }
+                idleWaiters.append(c)
+                lock.unlock()
+            }
+        }
+
+        private func finishTurn(event: String, text: String, status: Int32, onlyTurn: Int? = nil) {
+            lock.lock()
+            guard busy, onlyTurn == nil || onlyTurn == turn else { lock.unlock(); return }
+            if onlyTurn != nil { staleResults += 1 }   // closed by the timeout: its result may still come
+            busy = false; cancelling = false
+            lastActivity = Date(); lastStatus = status
+            let secs = Int(Date().timeIntervalSince(turnStart))
+            let waiters = idleWaiters; idleWaiters = []
+            lock.unlock()
+            emit(json, event, text + (json ? "" : " (\(secs)s)"))
+            switch event {
+            case "done": Overlay.status(String(text.prefix(80)), style: "done", seconds: 3)
+            case "cancelled": Overlay.status("Stopped", style: "paused", seconds: 2)
+            default: Overlay.status("Couldn't finish: \(text.prefix(60))", style: "paused", seconds: 4)
+            }
+            waiters.forEach { $0.resume(returning: status) }
+        }
+
+        private func ended(_ status: Int32) {
+            finishTurn(event: "error", text: "The agent stopped unexpectedly.", status: status == 0 ? 1 : status)
+        }
+
+        private func handle(_ line: String) {
+            guard let obj = (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any] else { return }
             switch obj["type"] as? String {
             case "assistant":
                 let content = ((obj["message"] as? [String: Any])?["content"] as? [[String: Any]]) ?? []
                 for c in content {
                     if c["type"] as? String == "tool_use" {
-                        emit(json, "step", describe(tool: c["name"] as? String ?? "", input: c["input"] as? [String: Any] ?? [:]))
+                        let d = Agent.describe(tool: c["name"] as? String ?? "", input: c["input"] as? [String: Any] ?? [:])
+                        emit(json, "step", d)
                     } else if c["type"] as? String == "text", let t = c["text"] as? String, !t.isEmpty {
-                        emit(json, "say", t); lastSay = t
+                        emit(json, "say", t); lock.lock(); lastSay = t; lock.unlock()
                     }
                 }
             case "user":
@@ -109,17 +266,20 @@ enum Agent {
                     emit(json, "warn", String(text.prefix(200)))
                 }
             case "result":
-                finalText = obj["result"] as? String ?? ""
-                failed = obj["is_error"] as? Bool ?? false
+                lock.lock()
+                if staleResults > 0 { staleResults -= 1; lock.unlock(); return }
+                let wasCancelling = cancelling; let say = lastSay
+                lock.unlock()
+                if wasCancelling { finishTurn(event: "cancelled", text: "Stopped.", status: 130); return }
+                let finalText = obj["result"] as? String ?? ""
+                let failed = obj["is_error"] as? Bool ?? false
+                let same = finalText.trimmingCharacters(in: .whitespacesAndNewlines) == say.trimmingCharacters(in: .whitespacesAndNewlines)
+                let summary = finalText.isEmpty ? (failed ? "The agent stopped with an error." : "Done.")
+                    : (!json && same ? "Done." : finalText)
+                finishTurn(event: failed ? "error" : "done", text: summary, status: failed ? 1 : 0)
             default: break
             }
         }
-        p.waitUntilExit()
-        let secs = Int(Date().timeIntervalSince(started))
-        let summary = finalText.isEmpty ? (failed ? "The agent stopped with an error." : "Done.")
-            : (!json && finalText.trimmingCharacters(in: .whitespacesAndNewlines) == lastSay.trimmingCharacters(in: .whitespacesAndNewlines) ? "Done." : finalText)
-        emit(json, failed || p.terminationStatus != 0 ? "error" : "done", summary + (json ? "" : " (\(secs)s)"))
-        return p.terminationStatus
     }
 
     nonisolated(unsafe) static var signalSources: [DispatchSourceSignal] = []
@@ -139,13 +299,16 @@ enum Agent {
         case "key": return "Pressing \(v("combo") ?? "")"
         case "scroll": return "Scrolling \(v("direction") ?? "down")"
         case "open": return "Opening " + [v("app"), v("url")].compactMap { $0 }.joined(separator: " ")
-        case "wait_for": return "Waiting for \"\(v("text") ?? "")\""
+        case "wait_for": return "Waiting for \"\(v("text") ?? v("condition") ?? "")\""
         case "drag":
             let a = v("from_id").map { "#\($0)" } ?? v("from_query") ?? "(\(v("from_x") ?? ""),\(v("from_y") ?? ""))"
             let b = v("to_id").map { "#\($0)" } ?? v("to_query") ?? "(\(v("to_x") ?? ""),\(v("to_y") ?? ""))"
             return "Dragging \(a) to \(b)"
         case "hover": return "Hovering over " + (v("id").map { "#\($0)" } ?? v("query") ?? "(\(v("x") ?? ""),\(v("y") ?? ""))")
         case "handoff": return "Waiting for you: \(v("reason") ?? "")"
+        case "camera": return "Looking through the camera"
+        case "annotate": return "Showing you: " + ((a["shapes"] as? [[String: Any]])?.compactMap { $0["text"] as? String }.joined(separator: "; ") ?? "")
+        case "clear_annotations": return "Clearing the annotations"
         case "steps":
             let list = (a["steps"] as? [[String: Any]]) ?? []
             return list.map { describe(tool: $0["tool"] as? String ?? "", input: $0) }.joined(separator: " → ")

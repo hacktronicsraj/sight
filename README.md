@@ -68,6 +68,7 @@ dialog that defaults to Deny.
 ```sh
 $B agent "open youtube in chrome, search 3blue1brown neural network, play the first video from 2:30"
 $B agent --json "..."      # one JSON event per line: start/step/say/warn/done/error/cancelled
+$B agent --session --json  # warm session; stdin JSON lines {"t":"task"|"cancel"|"reset"}
 $B do click '{"query":"Send"}'   # one tool call, for testing
 ```
 
@@ -88,6 +89,45 @@ fn + control to push-to-talk. Wispr keeps shortcuts with your account, so editin
 file doesn't stick. Dr Watson runs
 `~/Personal/sight/sightd/.build/release/sightd` (override with `SIGHT_BIN`). Because Dr Watson
 launches it, **Dr Watson** needs the Accessibility and Screen Recording permissions.
+
+## Live mode: Skydive-style, with our own parts
+
+OpenAI's Skydive streams live video and voice into one model that acts while the streams
+run. We can't stream video into Claude, so Sight splits the job the way Freefall does:
+perception and quick judgments are continuous and local, and Claude only plans.
+
+| Skydive | Sight |
+|---|---|
+| Live video into the model | `Live.swift`: a 15 fps, 480 px ScreenCaptureKit stream, reduced to a 40×26 luminance grid. Actions wait until the app settles instead of fixed sleeps. The next `observe` is prepared while Claude thinks (0.1 s instead of 0.3 s). Results say "(no visible change)" when a click did nothing. |
+| The model judges as it goes | A separate local decision model. `steps` items take `expect` ("the compose window is open", or quoted exact text). Apple's on-device model judges it from the screen text (permissive guardrails, about 1.5 s); the LFM3 sidecar judges the image if Apple refuses. A batch only returns to Claude when an expectation fails. `wait_for` also takes `condition`, checked again on every screen change. |
+| Persistent session | `sightd agent --session --json` keeps one warm `claude -p --input-format stream-json` process. Follow-ups remember earlier requests. A message sent mid-task steers it at the next tool call. `cancel` interrupts but keeps the session. It ends after 15 idle minutes (`SIGHT_SESSION_IDLE`). |
+| Live voice, no push-to-talk | Dr Watson: ⌘L toggles live voice. It transcribes on-device with SpeechAnalyzer and uses a wake word ("Sight…") or Apple's model to decide if speech is meant for the Mac. The session is pre-warmed when the bar opens. |
+| Draws on screen, "show me" | `sightd overlay`: a click-through layer hidden from screen capture. It shows a status pill, a ring where it's about to click, and the risky-step countdown. The `annotate` tool circles or boxes the next control with an instruction ("show me how…" teaches instead of doing). |
+| Mouse overrides, Esc Esc stops | The overlay's event tap sees every input. Sight's own events carry a marker; anything else is you. If you touch the mouse or keyboard, actions pause until you've been idle 1.5 s (over to you after 45 s). Esc twice stops the run. Phone touches count as you too. |
+| Pause before sending/deleting | Steps with `risky_reason` get a 2 s on-screen countdown; one Esc cancels it. `SIGHT_COUNTDOWN=n`; `SIGHT_CONFIRM=off` skips it; `=risky` asks instead. |
+| Webcam | `camera` tool: one photo, only when you ask ("look at what I'm holding"). |
+| Speed settings | `SIGHT_SPEED=fast` (no pause before acting), `balanced` (default; the ring lands first), `deliberate` (the pointer glides visibly). `SIGHT_MODEL` picks the Claude model. |
+
+Measured with a warm session (2026-12-15, same tasks as before):
+
+| Task | Before | Now |
+|---|---|---|
+| System Settings: which displays | 20 s | 4.3 s |
+| Calendar: switch to week view | 36 s | 4.3 s |
+| Calculator 58 × 73 | 7 s | 5.0 s |
+| YouTube search + open first video | 15 s | 10.4 s |
+| "Show me where week view is" (annotate, no click) | — | 5.2 s |
+| Steer mid-task (jazz → rain sounds) | — | 13 s total |
+
+## Phone remote
+
+`sightd remote` serves port 7880 (Dr Watson keeps `sightd remote --managed` running). Over
+a token-locked WebSocket it streams the main display as JPEG and accepts taps, scrolls,
+drags, typing, keys, and tasks for the persistent agent session (a task sent while one runs
+steers it; also `cancel` and `reset`). The token is in `~/.config/sight/remote-token`
+(`sightd remote-token`). A Cloudflare named tunnel (LaunchAgent `local.sight.tunnel`)
+publishes it at `wss://sight-mac.<domain>`. The client is the Mac tab in the finance app
+(pft-native).
 
 ## How it works
 

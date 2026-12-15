@@ -54,9 +54,27 @@ enum Risk {
         if env["SIGHT_AUTO_CONFIRM"] == "1" { return true }  // tests only
         // The user chose (2026-12-15) not to be asked about clicks, typing or key presses.
         // SIGHT_CONFIRM=risky turns the prompts back on.
-        if env["SIGHT_CONFIRM"] != "risky" { return true }
-        if let r = askDrWatson(title: title, detail: detail, timeout: timeout) { return r }
-        return askDialog(title: title, detail: detail, timeout: timeout)
+        // Default: no question, but a short visible countdown that Esc cancels (like Skydive's
+        // pause before sending). SIGHT_CONFIRM=off skips it; =risky asks instead.
+        let mode = env["SIGHT_CONFIRM"] ?? "countdown"
+        if mode == "risky" {
+            if let r = askDrWatson(title: title, detail: detail, timeout: timeout) { return r }
+            return askDialog(title: title, detail: detail, timeout: timeout)
+        }
+        if mode == "off" || mode == "none" { return true }
+        return countdown(detail.replacingOccurrences(of: "\n", with: " "))
+    }
+
+    /// Shows "<what> in 2…" on screen; false if the user pressed Esc (or stopped Sight) meanwhile.
+    static func countdown(_ what: String) -> Bool {
+        let secs = max(1, Int(ProcessInfo.processInfo.environment["SIGHT_COUNTDOWN"] ?? "2") ?? 2)
+        let start = Signals.nowMs()
+        Overlay.countdown(String(what.prefix(70)), seconds: secs)
+        for _ in 0..<(secs * 10) {
+            usleep(100_000)
+            if Signals.lastStopMs > start { return false }
+        }
+        return true
     }
 
     /// Same line-JSON protocol as ~/.drwatson/agent-prompt-hook.py. nil = Dr Watson unavailable.

@@ -38,7 +38,9 @@ final class Operator {
     // MARK: look
 
     func observe(filter: String?, icons: Bool = false, maxElements: Int = 120, maxText: Int = 60) async throws -> Result {
-        let s = try await pipeline.snapshot()
+        let s = try await freshSnapshot()
+        let wb = s.frame.bounds
+        LiveScreen.shared.watch(CGRect(x: wb.x, y: wb.y, width: wb.w, height: wb.h))
         let ctx = pipeline.context(s)
         lastApp = s.frame.app
         lastFrame = s.frame
@@ -127,6 +129,19 @@ final class Operator {
                       imagePNGBase64: data.base64EncodedString())
     }
 
+    /// A still from the camera, as an image for the planner (and a local answer if asked).
+    func camera(question: String?) async throws -> Result {
+        let img = try await Camera.still()
+        let (small, _) = Imaging.fit(img, maxSide: 1024)
+        let path = try Imaging.write(small, name: "camera-\(UUID().uuidString.prefix(8)).png")
+        let data = try Data(contentsOf: URL(fileURLWithPath: path))
+        var text = "camera photo attached (the user facing the Mac; it is mirrored like a selfie view)."
+        if let q = question, !q.isEmpty, let a = await pipeline.apple.answerFromImage(question: q, image: path, ocr: "") {
+            text += " Local model on '\(q)': \(a)"
+        }
+        return Result(text: text, imagePNGBase64: data.base64EncodedString())
+    }
+
     func ask(_ q: String) async throws -> Result {
         let c = try await pipeline.ask(q, in: try await pipeline.snapshot())
         return Result(text: "\(c.answer ?? "(no answer)")  [confidence \(String(format: "%.2f", c.confidence ?? 0))]")
@@ -157,17 +172,162 @@ final class Operator {
     func waitFor(_ text: String, timeout: Double) async throws -> Result {
         let deadline = Date().addingTimeInterval(min(timeout, 30))
         repeat {
-            let s = try await pipeline.snapshot()
+            let seen = Date()
+            let s = try await freshSnapshot()
             let all = pipeline.context(s).elements + s.ocr
             if let hit = all.first(where: { $0.text.localizedCaseInsensitiveContains(text) }) {
                 return Result(text: "found \"\(hit.text.prefix(70))\" @(\(Int(hit.box.midX)),\(Int(hit.box.midY))) in \(s.frame.app)")
             }
-            try await Task.sleep(nanoseconds: 600_000_000)
+            try checkStopped()
+            // Re-check as soon as the screen changes (or every 0.6 s without a live stream).
+            if LiveScreen.shared.running { _ = await LiveScreen.shared.nextChange(after: seen, timeout: 1.5) }
+            else { try await Task.sleep(nanoseconds: 600_000_000) }
         } while Date() < deadline
         return Result(text: "timed out after \(Int(timeout))s waiting for \"\(text)\"", isError: true)
     }
 
+    // MARK: live screen
+
+    private var prefetch: Task<Pipeline.Snapshot, Error>?
+    private var prefetchStarted = Date.distantPast
+
+    /// Prepare the next observe while the planner thinks (only with a live stream to tell
+    /// whether it's still current).
+    private func startPrefetch() {
+        guard LiveScreen.shared.running, prefetch == nil else { return }
+        prefetchStarted = Date()
+        let p = pipeline
+        prefetch = Task { try await p.snapshot() }
+    }
+
+    /// The prefetched snapshot if the screen hasn't changed since it was taken; else a new one.
+    private func freshSnapshot() async throws -> Pipeline.Snapshot {
+        if let t = prefetch {
+            prefetch = nil
+            if let s = try? await t.value, LiveScreen.shared.running, LiveScreen.shared.lastChange < prefetchStarted { return s }
+        }
+        return try await pipeline.snapshot()
+    }
+
+    /// Wait for the app to react (screen settles), then prefetch. Returns a note for the planner.
+    private func settled(_ t0: Date, atLeast: Double = 0.15, quiet: Double = 0.3, max: Double = 2.5, fallback: Double) async -> String {
+        let st = await LiveScreen.shared.settle(since: t0, atLeast: atLeast, quiet: quiet, max: max, fallback: fallback)
+        startPrefetch()
+        guard LiveScreen.shared.running else { return "" }
+        if !st.changed { return " (no visible change)" }
+        return st.settled ? "" : " (screen still changing after \(String(format: "%.1f", st.waited))s)"
+    }
+
+    /// Screen as compact text for the local decision model.
+    func screenText(_ s: Pipeline.Snapshot) -> String {
+        let ctx = pipeline.context(s)
+        var out = "app: \(s.frame.app); window: \(s.frame.windowTitle ?? "")\n"
+        if let f = AX.focusedElement(), f.subrole != "AXSecureTextField" {
+            out += "focused: \(short(f.role)) \"\(f.name.prefix(60))\"" + (f.value.map { " = \"\($0.prefix(120))\"" } ?? "") + "\n"
+        }
+        for e in ctx.elements.prefix(150) where !e.text.isEmpty || e.value != nil {
+            out += "\(short(e.role)) \"\(e.text.prefix(60))\"" + (e.value.map { " = \"\($0.prefix(100))\"" } ?? "") + "\n"
+        }
+        out += "text:\n" + s.ocr.prefix(150).map { String($0.text.prefix(100)) }.joined(separator: "\n")
+        return String(out.prefix(9000))
+    }
+
+    /// The local decision model: does the screen now show `condition`? Exact quoted text is checked
+    /// directly; anything else goes to the on-device Apple model. nil = can't tell (no model).
+    func check(_ condition: String) async throws -> (holds: Bool?, how: String) {
+        let s = try await freshSnapshot()
+        let quoted = Self.quoted(condition)
+        if !quoted.isEmpty {
+            let hay = (pipeline.context(s).elements.flatMap { [$0.text, $0.value ?? ""] } + s.ocr.map(\.text) + [s.frame.windowTitle ?? ""])
+                .joined(separator: "\n").lowercased()
+            let missing = quoted.filter { !hay.contains($0.lowercased()) }
+            return (missing.isEmpty, missing.isEmpty ? "text found" : "not on screen: \(missing.map { "\"\($0)\"" }.joined(separator: ", "))")
+        }
+        let apple = pipeline.apple, text = screenText(s)
+        if let r = await withDeadline(3, { await apple.holds(condition: condition, screen: text) }) { return (r, "local model") }
+        // Apple's model unavailable, refused the page text, or too slow: ask the local vision model about the image.
+        let vlm = pipeline.vlm, img = s.overviewPath
+        if let r = await withDeadline(6, { try? await vlm.describe(image: img, question: "Answer only yes or no. Does this screen show: \(condition)?", maxTokens: 4) }) {
+            let a = r.text.lowercased()
+            if a.hasPrefix("yes") { return (true, "local vision model") }
+            if a.hasPrefix("no") { return (false, "local vision model") }
+        }
+        return (nil, "unverified (local models unavailable)")
+    }
+
+    static func quoted(_ s: String) -> [String] {
+        var out: [String] = []
+        for pair in [("\"", "\""), ("'", "'"), ("“", "”"), ("‘", "’")] {
+            var rest = Substring(s)
+            while let a = rest.range(of: pair.0) {
+                let after = rest[a.upperBound...]
+                guard let b = after.range(of: pair.1) else { break }
+                let q = after[..<b.lowerBound].trimmingCharacters(in: .whitespaces)
+                if !q.isEmpty { out.append(q) }
+                rest = after[b.upperBound...]
+            }
+            if !out.isEmpty { break }
+        }
+        return out
+    }
+
+    /// wait_for with a described condition, judged by the local decision model on each screen change.
+    func waitUntil(_ condition: String, timeout: Double) async throws -> Result {
+        let deadline = Date().addingTimeInterval(min(timeout, 30))
+        repeat {
+            let seen = Date()
+            let (ok, how) = try await check(condition)
+            if ok == true { return Result(text: "condition holds (\(how)): \(condition)") }
+            if ok == nil { return Result(text: "can't verify '\(condition)' locally (\(how)); observe instead", isError: true) }
+            try checkStopped()
+            if LiveScreen.shared.running { _ = await LiveScreen.shared.nextChange(after: seen, timeout: max(0.1, min(2, deadline.timeIntervalSinceNow))) }
+            else { try await Task.sleep(nanoseconds: 800_000_000) }
+        } while Date() < deadline
+        return Result(text: "timed out after \(Int(timeout))s; condition not met: \(condition)", isError: true)
+    }
+
     // MARK: act
+
+    /// Set by the MCP server when a tool call starts; a stop request after it aborts the call.
+    var callStartMs: UInt64 = Signals.nowMs()
+
+    func checkStopped() throws {
+        if Signals.lastStopMs > callStartMs {
+            Overlay.status("Stopped", style: "paused", seconds: 2)
+            throw SightError("STOPPED by the user (Esc). Stop the task now, do nothing else, and say briefly where you stopped.")
+        }
+    }
+
+    /// Before every action: honour a stop, wait while the user is using the mouse or keyboard
+    /// (they take over just by touching it), then show on screen what is about to happen.
+    func beforeAction(_ what: String, at p: (Double, Double)? = nil, label: String = "") async throws {
+        try checkStopped()
+        if Signals.secondsSinceHuman < 1.0 {
+            Overlay.status("Paused: you're using the Mac. I'll carry on when you stop.", style: "paused")
+            let deadline = Date().addingTimeInterval(45)
+            while Signals.secondsSinceHuman < 1.5 {
+                try checkStopped()
+                if Date() > deadline {
+                    Overlay.status("Over to you", style: "paused", seconds: 3)
+                    throw SightError("The user took over the mouse/keyboard and is still using it. Stop now and tell them briefly what is left to do.")
+                }
+                try await Task.sleep(nanoseconds: 200_000_000)
+            }
+        }
+        Overlay.status(what)
+        guard let p else { return }
+        Overlay.point(p.0, p.1, label: String(label.prefix(40)))
+        switch Self.speed {
+        case "fast": break
+        case "deliberate":
+            Actions.glide(to: p, seconds: 0.35)
+            try await Task.sleep(nanoseconds: 350_000_000)
+        default: try await Task.sleep(nanoseconds: 140_000_000)   // balanced: the ring lands first
+        }
+    }
+
+    /// SIGHT_SPEED: fast (no pause before acting), balanced (default), deliberate (visible pointer glide).
+    static let speed = ProcessInfo.processInfo.environment["SIGHT_SPEED"] ?? "balanced"
 
     /// target: element id from observe/find, or a description to locate, or explicit x,y.
     func click(id: Int?, query: String?, x: Double?, y: Double?, button: String, count: Int, reason: String?) async throws -> Result {
@@ -177,14 +337,17 @@ final class Operator {
                 return Result(text: "DENIED by the user: \(why). Do not retry; ask what to do instead or stop.", isError: true)
             }
         }
+        try await beforeAction("Clicking " + (label.isEmpty ? "" : "\"\(label.prefix(50))\""), at: pt, label: label)
+        let t0 = Date()
         Actions.click(x: pt.0, y: pt.1, button: button, count: count)
-        try await Task.sleep(nanoseconds: 500_000_000)
-        return Result(text: "clicked \(label.isEmpty ? "" : "\"\(label.prefix(60))\" ")at (\(Int(pt.0)),\(Int(pt.1)))")
+        let note = await settled(t0, fallback: 0.5)
+        return Result(text: "clicked \(label.isEmpty ? "" : "\"\(label.prefix(60))\" ")at (\(Int(pt.0)),\(Int(pt.1)))" + note)
     }
 
     func type(_ text: String, id: Int?, query: String?, submit: Bool, reason: String?) async throws -> Result {
         if id != nil || query != nil {
-            let (pt, _) = try await resolve(id: id, query: query, x: nil, y: nil)
+            let (pt, label) = try await resolve(id: id, query: query, x: nil, y: nil)
+            try await beforeAction("Clicking into \"\(label.prefix(40))\"", at: pt, label: label)
             Actions.click(x: pt.0, y: pt.1)
             try await Task.sleep(nanoseconds: 300_000_000)
         }
@@ -197,6 +360,7 @@ final class Operator {
                 return Result(text: "DENIED by the user: \(why).", isError: true)
             }
         }
+        try await beforeAction("Typing \"\(text.prefix(40))\(text.count > 40 ? "…" : "")\"")
         Actions.type(text)
         var note = "typed \(text.count) characters"
         // Read the field back so a dropped or reordered key is visible to the planner.
@@ -213,10 +377,12 @@ final class Operator {
                     return Result(text: "typed, but sending was DENIED by the user. The text is still in the field.", isError: true)
                 }
             }
+            let t0 = Date()
             try Actions.key("return")
-            note += " and pressed return"
+            note += " and pressed return" + (await settled(t0, max: 4, fallback: 0.4))
+        } else {
+            startPrefetch()
         }
-        try await Task.sleep(nanoseconds: 400_000_000)
         return Result(text: note)
     }
 
@@ -226,23 +392,28 @@ final class Operator {
                 return Result(text: "DENIED by the user: \(why).", isError: true)
             }
         }
+        try await beforeAction("Pressing \(combo)")
+        let t0 = Date()
         try Actions.key(combo)
-        try await Task.sleep(nanoseconds: 350_000_000)
-        return Result(text: "pressed \(combo)")
+        let note = await settled(t0, fallback: 0.35)
+        return Result(text: "pressed \(combo)" + note)
     }
 
     func drag(from: (id: Int?, query: String?, x: Double?, y: Double?), to: (id: Int?, query: String?, x: Double?, y: Double?),
               seconds: Double, modifiers: String?) async throws -> Result {
         let (a, la) = try await resolve(id: from.id, query: from.query, x: from.x, y: from.y)
         let (b, lb) = try await resolve(id: to.id, query: to.query, x: to.x, y: to.y)
+        try await beforeAction("Dragging", at: a, label: la)
+        Overlay.point(b.0, b.1, label: lb)
         Actions.drag(from: a, to: b, seconds: max(0.2, min(seconds, 3)), flags: Actions.flags(modifiers))
-        try await Task.sleep(nanoseconds: 500_000_000)
+        _ = await settled(Date(), fallback: 0.5)
         func name(_ l: String, _ p: (Double, Double)) -> String { l.isEmpty ? "(\(Int(p.0)),\(Int(p.1)))" : "\"\(l.prefix(50))\"" }
         return Result(text: "dragged \(name(la, a)) to \(name(lb, b))\(modifiers.map { " holding \($0)" } ?? "")")
     }
 
     func hover(id: Int?, query: String?, x: Double?, y: Double?, seconds: Double) async throws -> Result {
         let (p, label) = try await resolve(id: id, query: query, x: x, y: y)
+        try await beforeAction("Hovering", at: p, label: label)
         Actions.move(x: p.0, y: p.1)
         try await Task.sleep(nanoseconds: UInt64(max(0.3, min(seconds, 5)) * 1_000_000_000))
         return Result(text: "hovering over \(label.isEmpty ? "(\(Int(p.0)),\(Int(p.1)))" : "\"\(label.prefix(60))\"") — observe to see what appeared")
@@ -266,15 +437,42 @@ final class Operator {
         let (dx, dy): (Int, Int) = switch direction.lowercased() {
         case "up": (0, -n); case "left": (-n, 0); case "right": (n, 0); default: (0, n)
         }
+        try await beforeAction("Scrolling \(direction)")
+        let t0 = Date()
         Actions.scroll(x: px!, y: py!, dx: dx, dy: dy)
-        try await Task.sleep(nanoseconds: 400_000_000)
-        return Result(text: "scrolled \(direction) \(n) at (\(Int(px!)),\(Int(py!)))")
+        let note = await settled(t0, fallback: 0.4)
+        return Result(text: "scrolled \(direction) \(n) at (\(Int(px!)),\(Int(py!)))" + note)
     }
 
     func open(app: String?, url: String?) async throws -> Result {
+        try await beforeAction("Opening " + [app, url.map { String($0.prefix(60)) }].compactMap { $0 }.joined(separator: " "))
+        LiveScreen.shared.watch(nil)   // the new window can be anywhere on the display
+        let t0 = Date()
         try Actions.open(app: app, url: url)
-        try await Task.sleep(nanoseconds: 1_200_000_000)
+        _ = await settled(t0, atLeast: 0.5, quiet: 0.5, max: 5, fallback: 1.2)
         return Result(text: "opened \([app, url].compactMap { $0 }.joined(separator: " ")); frontmost is now \(frontApp())")
+    }
+
+    /// "Show me how": draw circles/boxes/arrows/labels on screen instead of acting.
+    /// Each shape names an element id (or x,y) plus optional text.
+    func annotate(_ shapes: [[String: Any]], seconds: Double) async throws -> Result {
+        var out: [[String: Any]] = [], notes: [String] = []
+        for sh in shapes.prefix(12) {
+            var o = sh
+            let id = (sh["id"] as? Int) ?? (sh["id"] as? Double).map(Int.init)
+            if let id {
+                guard let e = lastElements[id] else { notes.append("unknown id \(id)"); continue }
+                o["x"] = e.box.midX; o["y"] = e.box.midY
+                if o["w"] == nil { o["w"] = e.box.w }
+                if o["h"] == nil { o["h"] = e.box.h }
+                if o["r"] == nil { o["r"] = max(18, min(60, max(e.box.w, e.box.h) / 2 + 8)) }
+            }
+            guard o["x"] != nil, o["y"] != nil else { notes.append("shape without id or x,y skipped"); continue }
+            out.append(o)
+        }
+        guard !out.isEmpty else { return Result(text: "nothing drawn: " + notes.joined(separator: "; "), isError: true) }
+        Overlay.annotate(out, seconds: seconds)
+        return Result(text: "showing \(out.count) annotation(s) for \(Int(seconds))s" + (notes.isEmpty ? "" : " (\(notes.joined(separator: "; ")))"))
     }
 
     // MARK: helpers

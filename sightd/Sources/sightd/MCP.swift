@@ -29,8 +29,9 @@ enum MCP {
               "id": int("Element to scroll at"), "x": num("Screen x"), "y": num("Screen y")], []),
         tool("open", "Open an app by name and/or a URL (in the default browser, or in the given app). Prefer this over clicking through menus; URLs with query parameters (search, timestamps) skip many steps.",
              ["app": str("App name, e.g. 'Google Chrome', 'Spotify', 'Notes'"), "url": str("URL or file path")], []),
-        tool("wait_for", "Wait until some text or element name appears on screen (e.g. after a page load). Only wait for text you are sure will appear verbatim (a page title, a result you searched for); otherwise just observe.",
-             ["text": str("Text to wait for"), "timeout": num("Seconds, default 5, max 30")], ["text"]),
+        tool("wait_for", "Wait until some text appears on screen (text), or until a described state holds (condition, judged on each screen change by a fast local model, e.g. 'the video is playing' or 'a dialog asking to save is open'). Only wait for text you are sure will appear verbatim; otherwise use condition or just observe.",
+             ["text": str("Text to wait for"), "condition": str("A state to wait for, in words; quote exact text to require it"),
+              "timeout": num("Seconds, default 5, max 30")], []),
         tool("drag", "Drag from one place to another (files, sliders, reordering, selecting text, moving windows). Each end is an element id, a description, or x,y.",
              ["from_id": int("Start element id"), "from_query": str("Start description"), "from_x": num("Start x"), "from_y": num("Start y"),
               "to_id": int("End element id"), "to_query": str("End description"), "to_x": num("End x"), "to_y": num("End y"),
@@ -40,15 +41,24 @@ enum MCP {
               "seconds": num("How long to wait while hovering, default 0.8")], []),
         tool("handoff", "Pause and ask the user to do something only they can do: sign in, enter a 2FA code or password, approve an admin/Touch ID prompt, solve a captcha. Waits until they finish, then continue the task.",
              ["reason": str("Short instruction shown to the user, e.g. 'sign in to Slack' or 'enter the 2FA code'")], ["reason"]),
+        tool("camera", "Take one photo with the Mac's camera, when the user asks you to look at something they hold up or show you (a note, a product, a gesture). Returns the image. Never use it unless asked.",
+             ["question": str("Optional question for a quick local answer about the photo")], []),
+        tool("annotate", "Draw on the user's screen without acting: circles, boxes, arrows and short labels. Use it when the user asks you to show, point out, or teach how to do something (\"show me where…\", \"how do I…\"): circle the next thing to click with a one-line instruction, then wait_for/observe until they've done it and annotate the next step. Replaces earlier annotations.",
+             ["shapes": ["type": "array", "description": "Up to 12 shapes. Each: {\"kind\": circle|box|arrow|label, \"id\": element id (or \"x\",\"y\" screen points), \"text\": short instruction shown next to it}. arrow may give from_x/from_y.",
+                         "items": ["type": "object", "properties": ["kind": str("circle (default), box, arrow, label"), "id": int("Element id"), "text": str("Label")]]],
+              "seconds": num("How long to keep them on screen, default 30")], ["shapes"]),
+        tool("clear_annotations", "Remove the annotations drawn by annotate.", [:], []),
         tool("steps", "Run several actions in one call, in order, then observe once. Use whenever you already know the next few actions (pressing a sequence of buttons, open → wait_for → type, cmd+l → type URL). Stops at the first failed or denied step. Element ids come from the latest observe; an observe inside the list refreshes them.",
-             ["steps": ["type": "array", "description": "Actions, each an object with a 'tool' (click, type, key, scroll, open, wait_for, observe, drag, hover) plus that tool's arguments, e.g. {\"tool\":\"click\",\"id\":7}",
-                        "items": ["type": "object", "properties": ["tool": str("Tool name")], "required": ["tool"]]],
+             ["steps": ["type": "array", "description": "Actions, each an object with a 'tool' (click, type, key, scroll, open, wait_for, observe, drag, hover) plus that tool's arguments, e.g. {\"tool\":\"click\",\"id\":7}. Add \"expect\" to say what should be true after a step (e.g. \"the compose window is open\", or exact text in quotes: \"'Message sent'\"); a fast local model checks it on the live screen and stops the batch there if it isn't, so you can safely send longer batches.",
+                        "items": ["type": "object", "properties": ["tool": str("Tool name"), "expect": str("Optional: what should be true after this step")], "required": ["tool"]]],
               "observe_after": ["type": "boolean", "description": "Observe at the end (default true)"],
               "filter": str("Optional filter for that final observe")], ["steps"]),
     ]
 
     static func run(pipeline: Pipeline) async {
         let op = Operator(pipeline: pipeline)
+        // Keep the overlay (and its Esc / pause-on-input watch) alive while this session lives.
+        Task.detached { while true { Overlay.alive(); try? await Task.sleep(nanoseconds: 60_000_000_000) } }
         while let line = readLine(strippingNewline: true) {
             guard let d = line.data(using: .utf8),
                   let msg = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] else { continue }
@@ -61,13 +71,14 @@ enum MCP {
             case "initialize":
                 result = ["protocolVersion": (params["protocolVersion"] as? String) ?? "2025-06-18",
                           "capabilities": ["tools": [:]],
-                          "serverInfo": ["name": "sight", "version": "2.1.0"]]
+                          "serverInfo": ["name": "sight", "version": "2.2.0"]]
             case "tools/list":
                 result = ["tools": tools]
             case "tools/call":
                 let name = params["name"] as? String ?? ""
                 let a = params["arguments"] as? [String: Any] ?? [:]
                 let r: Operator.Result
+                op.callStartMs = Signals.nowMs()
                 do { r = try await call(name, a, op) } catch { r = .init(text: "error: \(error)", isError: true) }
                 var content: [[String: Any]] = [["type": "text", "text": r.text]]
                 if let img = r.imagePNGBase64 { content.append(["type": "image", "data": img, "mimeType": "image/png"]) }
@@ -104,7 +115,9 @@ enum MCP {
         case "scroll":
             return try await op.scroll(id: i("id"), x: n("x"), y: n("y"), direction: s("direction") ?? "down", amount: i("amount") ?? 10)
         case "open": return try await op.open(app: s("app"), url: s("url"))
-        case "wait_for": return try await op.waitFor(s("text") ?? "", timeout: n("timeout") ?? 5)
+        case "wait_for":
+            if let c = s("condition") { return try await op.waitUntil(c, timeout: n("timeout") ?? 5) }
+            return try await op.waitFor(s("text") ?? "", timeout: n("timeout") ?? 5)
         case "drag":
             return try await op.drag(from: (i("from_id"), s("from_query"), n("from_x"), n("from_y")),
                                      to: (i("to_id"), s("to_query"), n("to_x"), n("to_y")),
@@ -112,12 +125,19 @@ enum MCP {
         case "hover":
             return try await op.hover(id: i("id"), query: s("query"), x: n("x"), y: n("y"), seconds: n("seconds") ?? 0.8)
         case "handoff": return try await op.handoff(s("reason") ?? "finish this step")
+        case "camera": return try await op.camera(question: s("question"))
+        case "annotate": return try await op.annotate(a["shapes"] as? [[String: Any]] ?? [], seconds: n("seconds") ?? 30)
+        case "clear_annotations": Overlay.clearAnnotations(); return .init(text: "cleared")
         case "steps":
             guard let list = a["steps"] as? [[String: Any]], !list.isEmpty else { throw SightError("steps: give a non-empty list") }
             let allowed: Set<String> = ["click", "type", "key", "scroll", "open", "wait_for", "observe", "drag", "hover"]
             var out: [String] = []
             for (k, step) in list.prefix(25).enumerated() {
                 let tool = step["tool"] as? String ?? ""
+                if Signals.lastStopMs > op.callStartMs {
+                    out.append("STOPPED by the user (Esc) before step \(k + 1). Stop the task now.")
+                    return .init(text: out.joined(separator: "\n"), isError: true)
+                }
                 guard allowed.contains(tool) else {
                     out.append("\(k + 1). \(tool): not allowed in steps; stopped")
                     return .init(text: out.joined(separator: "\n"), isError: true)
@@ -127,7 +147,25 @@ enum MCP {
                 out.append("\(k + 1). \(tool): \(tool == "observe" ? "done" : r.text)")
                 if r.isError {
                     out.append("stopped at step \(k + 1); later steps were not run.")
+                    out.append("\n" + ((try? await op.observe(filter: nil))?.text ?? ""))
                     return .init(text: out.joined(separator: "\n"), isError: true)
+                }
+                // The local decision model checks the step's expected outcome on the live screen;
+                // the batch only comes back to the planner early when something is off.
+                if let expect = (step["expect"] as? String).flatMap({ $0.isEmpty ? nil : $0 }) {
+                    var (ok, how) = try await op.check(expect)
+                    if ok == false, LiveScreen.shared.running {   // slow app: give it one more change
+                        if await LiveScreen.shared.nextChange(after: Date(), timeout: 1.5) {
+                            _ = await LiveScreen.shared.settle(since: Date(), atLeast: 0, max: 2, fallback: 0)
+                            (ok, how) = try await op.check(expect)
+                        }
+                    }
+                    if ok == false {
+                        out.append("   expected \"\(expect)\" but it isn't so (\(how)); stopped, later steps were not run.")
+                        out.append("\n" + (try await op.observe(filter: nil)).text)
+                        return .init(text: out.joined(separator: "\n"), isError: true)
+                    }
+                    out.append("   ✓ \(expect) (\(how))")
                 }
             }
             if list.count > 25 { out.append("only the first 25 steps were run") }

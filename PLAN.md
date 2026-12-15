@@ -101,6 +101,12 @@ HTTP on 127.0.0.1.
   The Dr Watson command bar (⌥⇧⌘Space) is what Wispr Flow dictates into. Live tests:
   YouTube search and seek to a timestamp (31 s), Calculator 23×47 (42 s), Finder
   newest downloads (51 s).
+- **7 — phone remote** ✅ 2026-12-15. `sightd remote` (screen stream + touch + tasks over a
+  token WebSocket), Cloudflare tunnel, Mac tab in the finance app.
+- **8 — live mode (Skydive parity)** ✅ 2026-12-15. Persistent session with steering, a live
+  screen stream for settle/prefetch, a local decision model for `expect`/`condition`, overlay
+  (status, rings, annotate, countdown), Esc Esc stop, pause on user input, camera, live
+  voice in Dr Watson. See README "Live mode".
 - **later**: PDFs (Vision `RecognizeDocumentsRequest`), camera, more eval apps, icon-only
   buttons without AX (the main remaining miss), MLX Swift LM to drop the Python sidecar.
 

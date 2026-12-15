@@ -79,10 +79,13 @@ do {
             Task.detached { while true { try? await Task.sleep(nanoseconds: 2_000_000_000); if getppid() != parent { exit(0) } } }
         }
         while true { try await Task.sleep(nanoseconds: 3_600_000_000_000); _ = remote }
+    case "overlay":   // on-screen layer + Esc/pause input watch; started on demand
+        OverlayServer().run()
     case "remote-token":
         print(Remote.loadOrCreateToken())
     case "agent":
-        guard args.count > 1 else { fail("usage: sightd agent \"<task>\" [--json] [--model m]") }
+        if flag("--session") { exit(try await Agent.serve(json: jsonOut, model: modelOpt)) }
+        guard args.count > 1 else { fail("usage: sightd agent \"<task>\" [--json] [--model m] | sightd agent --session [--json]") }
         let code = try await Agent.run(task: args[1...].joined(separator: " "), json: jsonOut, model: modelOpt)
         exit(code)
     case "do":   // single tool call for testing: sightd do <tool> '<json args>'

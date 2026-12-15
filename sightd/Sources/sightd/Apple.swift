@@ -52,6 +52,24 @@ final class AppleModel: @unchecked Sendable {
         return try GenerationSchema(root: root, dependencies: [])
     }
 
+    /// The local decision model: does the screen (as text) satisfy `condition`? nil = can't tell.
+    func holds(condition: String, screen: String) async -> Bool? {
+        guard available, #available(macOS 27.0, *) else { return nil }
+        do {
+            // Screen text is arbitrary third-party content; the default guardrails reject a lot of it.
+            let model = SystemLanguageModel(guardrails: .permissiveContentTransformations)
+            let s = LanguageModelSession(model: model, instructions: """
+                You check whether a computer screen is in an expected state, using only the screen text given
+                (app, window title, focused element, interactive elements with their values, and on-screen text).
+                Answer yes only if the text clearly shows the condition holds; otherwise no.
+                """)
+            let r = try await s.respond(to: "Screen:\n\(screen)\n\nCondition: \(condition)\nDoes the condition hold?",
+                                        schema: try choice("Holds", ["yes", "no"]))
+            let v = (try? r.content.value(String.self, forProperty: "value")) ?? ""
+            return v == "yes" ? true : v == "no" ? false : nil
+        } catch { log("holds: \(error)"); return nil }
+    }
+
     func answerFromText(question: String, ocr: String) async -> String? {
         guard available, #available(macOS 27.0, *) else { return nil }
         do {
@@ -138,6 +156,7 @@ final class AppleModel: @unchecked Sendable {
     #else
     private func refresh() {}
     func answerFromText(question: String, ocr: String) async -> String? { nil }
+    func holds(condition: String, screen: String) async -> Bool? { nil }
     func answerFromImage(question: String, image: String, ocr: String) async -> String? { nil }
     func reconcile(question: String, a: String, b: String, ocr: String) async -> Verdict? { nil }
     func choose(query: String, options: [Located], image: String) async -> Int? { nil }

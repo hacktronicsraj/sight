@@ -44,6 +44,19 @@ enum Actions {
         up?.flags = flags; post(up)
     }
 
+    /// Moves the pointer visibly from where it is to `p` (SIGHT_SPEED=deliberate).
+    static func glide(to p: (Double, Double), seconds: Double) {
+        let a = CGEvent(source: nil)?.location ?? CGPoint(x: p.0, y: p.1)
+        let steps = max(6, Int(seconds * 60))
+        for i in 1...steps {
+            let t = Double(i) / Double(steps)
+            let e = 1 - pow(1 - t, 3)
+            post(CGEvent(mouseEventSource: nil, mouseType: .mouseMoved,
+                         mouseCursorPosition: CGPoint(x: a.x + (p.0 - a.x) * e, y: a.y + (p.1 - a.y) * e), mouseButton: .left))
+            usleep(useconds_t(seconds / Double(steps) * 1_000_000))
+        }
+    }
+
     /// Moves the pointer without clicking (hover menus, tooltips).
     static func move(x: Double, y: Double) {
         post(CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: CGPoint(x: x, y: y), mouseButton: .left))
@@ -180,18 +193,32 @@ enum Actions {
             let msg = String(decoding: err.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
             throw SightError("open failed: \(msg.trimmingCharacters(in: .whitespacesAndNewlines))")
         }
-        if let app, !app.isEmpty {   // bring it to front even if it was already running (no AppleScript: needs no Automation permission)
-            let target = app.lowercased().replacingOccurrences(of: ".app", with: "")
+        // Bring it to front even if it was already running (no AppleScript: needs no Automation permission).
+        // A bare URL goes to its default handler (the browser), which `open` doesn't always activate
+        // when its window is on another display.
+        var handler: URL?
+        if (app ?? "").isEmpty, let url, let u = URL(string: url), u.scheme != nil {
+            handler = NSWorkspace.shared.urlForApplication(toOpen: u)
+        }
+        if (app ?? "").isEmpty == false || handler != nil {
+            let target = (app ?? "").lowercased().replacingOccurrences(of: ".app", with: "")
             usleep(300_000)
             if let r = NSWorkspace.shared.runningApplications.first(where: {
-                ($0.localizedName?.lowercased() == target) || ($0.bundleURL?.deletingPathExtension().lastPathComponent.lowercased() == target)
+                if let h = handler { return $0.bundleURL?.standardizedFileURL == h.standardizedFileURL }
+                return ($0.localizedName?.lowercased() == target) || ($0.bundleURL?.deletingPathExtension().lastPathComponent.lowercased() == target)
             }) {
                 r.activate(options: [.activateAllWindows])
             }
         }
     }
 
-    private static func post(_ e: CGEvent?) { e?.post(tap: .cghidEventTap) }
+    /// Every synthetic event carries Signals.marker so the overlay's input watch can tell
+    /// Sight's input from the user's.
+    private static func post(_ e: CGEvent?) {
+        guard let e else { return }
+        e.setIntegerValueField(.eventSourceUserData, value: Signals.marker)
+        e.post(tap: .cghidEventTap)
+    }
 
     static let keyCodes: [String: CGKeyCode] = {
         var m: [String: CGKeyCode] = [
