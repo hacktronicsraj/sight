@@ -34,9 +34,12 @@ enum Agent {
     - Take shortcuts. Open apps and URLs directly with `open` instead of clicking through menus.
       URLs can carry the work: YouTube search https://www.youtube.com/results?search_query=WORDS ;
       YouTube timestamp: add &t=SECONDS to a watch URL (12:34 → t=754) ; Google https://www.google.com/search?q=WORDS ;
-      Maps https://maps.google.com/?q=PLACE . Keyboard shortcuts are fine (cmd+l address bar, cmd+t new tab, space play/pause).
-    - `open` with a URL opens a NEW browser tab. Use it once to start; afterwards, to change the page in the
-      current tab, press cmd+l and type the URL with submit=true. Don't leave extra tabs behind.
+      Maps https://maps.google.com/?q=PLACE ; a System Settings pane: x-apple.systempreferences:com.apple.NAME-Settings.extension
+      (e.g. Displays-Settings, Network-Settings, Bluetooth-Settings, Sound-Settings) . Keyboard shortcuts are fine (cmd+l address bar, cmd+t new tab, space play/pause).
+    - `open` with a URL opens a NEW browser tab (no need for cmd+t first). Use it once to start; afterwards, to change
+      the page in the current tab: key cmd+l, type the full https:// URL, key forwarddelete (drops the browser's inline
+      autocompletion), key return. Don't leave extra tabs behind.
+    - Questions about what is on screen ("what does X show"): look now, even if you saw it earlier; it may have changed.
     - Text fields show their current contents after '=' in observe (e.g. the exact URL in the address bar); trust
       that over on-screen text, which comes from OCR and can misread characters.
     - Click by element id from the latest observe. If the thing is not listed, use `observe` with a filter, then `find`.
@@ -183,6 +186,8 @@ enum Agent {
         private var turnSigs: Set<String> = []
         /// A denial, stop or takeover happened this turn: never retry it on another model.
         private var turnNoRetry = false
+        /// The model that actually answered last (from the API's messages), to check routing.
+        private var apiModel = ""
 
         private func record(_ o: [String: Any]) {
             guard let runDir else { return }
@@ -416,7 +421,8 @@ enum Agent {
                                           "final": finalText, "seconds": secs, "ms": ms, "instant": instant,
                                           "tool_calls": turnTools, "tool_errors": turnErrors,
                                           "user_stopped": userStopped, "run": runDir?.lastPathComponent ?? "",
-                                          "model": currentModel, "tier": turnTier.rawValue, "route": turnRoute,
+                                          "model": currentModel, "api_model": apiModel,
+                                          "tier": routing ? turnTier.rawValue : "fixed", "route": turnRoute,
                                           "escalated": turnEscalated]
             lock.unlock()
             record(["kind": "outcome", "event": event, "text": text, "seconds": secs, "ms": ms])
@@ -450,6 +456,7 @@ enum Agent {
                 stream.handle(ev)
             case "assistant":
                 Timing.log("assistant_msg")
+                if let m = (obj["message"] as? [String: Any])?["model"] as? String { lock.lock(); apiModel = m; lock.unlock() }
                 let content = ((obj["message"] as? [String: Any])?["content"] as? [[String: Any]]) ?? []
                 for c in content {
                     if c["type"] as? String == "tool_use" {

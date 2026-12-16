@@ -107,7 +107,7 @@ perception and quick judgments are continuous and local, and Claude only plans.
 | Pause before sending/deleting | Steps with `risky_reason` get a 2 s on-screen countdown; one Esc cancels it. `SIGHT_COUNTDOWN=n`; `SIGHT_CONFIRM=off` skips it; `=risky` asks instead. |
 | Webcam | `camera` tool: one photo, only when you ask ("look at what I'm holding"). |
 | Acts while the plan is still coming | `Early.swift`: the session reads Claude's token stream (`--include-partial-messages`) and sends each `steps` element to its MCP server the moment its JSON closes; the first step starts 0.2–0.5 s before Claude finishes writing the call. Same code path as `steps` (stop checks, countdown, `expect`); risky steps, messaging apps and auth prompts never start early; the real call is matched by tool_use id and exact step equality, and nothing runs twice. `SIGHT_EARLY=0` turns it off; `SIGHT_TIMING=file.jsonl` logs the stream and tool timings. |
-| Speed settings | `SIGHT_SPEED=fast` (no pause before acting), `balanced` (default; the ring lands first), `deliberate` (the pointer glides visibly). `SIGHT_MODEL` picks the Claude model. |
+| Speed settings | `SIGHT_SPEED=fast` (no pause before acting), `balanced` (default; the ring lands first), `deliberate` (the pointer glides visibly). Models are routed per request (below); `SIGHT_MODEL` forces one. |
 | Background mode (from Freefall) | Clicks on an accessibility element (an observe id, or a query matched by AX label) run as `AXPress` (or AXPick / AXConfirm), and `type` into a native text field sets its value. The pointer and keyboard stay with you, and the target app doesn't need to be in front. If nothing changes on screen or in the window's AX tree, the click is retried once with the pointer (not for risky steps). Right-click, double-click, drag, hover, raw x,y and OCR/vision targets always use the pointer. Results say which lane ran ("pressed … via accessibility" vs "clicked"). `SIGHT_LANE=auto` (default), `pointer` (old behaviour), `ax` (no fallback: an error instead). Calculator: 0.2–0.4 s per press vs 0.7–0.8 s with the pointer. |
 
 Measured with a warm session (2026-12-15, same tasks as before):
@@ -135,7 +135,14 @@ Task lines on the session's stdin take optional fields (Dr Watson and the phone 
   forward (browsers, Finder, System Settings), scroll up/down (± "a bit" / "a lot"), scroll to top/bottom,
   page up/down, play/pause (only a media app, or YouTube in a browser), volume up/down, mute/unmute,
   undo/redo, copy/paste, open/launch/switch to `<app>` (exact installed app name only), minimize,
-  full screen, zoom in/out/reset (browsers, Preview, Maps). Anything else, anything compound ("scroll
+  full screen, zoom in/out/reset (browsers, Preview, Maps); reload / hard refresh (browsers), new window /
+  new incognito window (browsers, Finder), close window (browsers ⌘⇧W; Finder and simple utility apps ⌘W; never
+  quits), "go to youtube.com" (only a clear domain or URL: ⌘L, type, forward-delete to drop autocompletion,
+  Return in the front browser; else the default browser), "open github.com" / "open a new tab and go to X"
+  (new tab), "search X on youtube/google", "google X", "open youtube and search for X" (opens the search URL;
+  "in Chrome"/"in Safari" picks the browser), "find X" (⌘F + type; browsers, Preview, TextEdit; 1–3 words, or
+  "find X on this page"), play/pause Spotify, next/previous song (media keys, only while Spotify or Music
+  runs), "scroll down three times", "open my downloads folder" (Finder). Anything else, anything compound ("scroll
   down to the comments and reply"), or a command that doesn't fit the front app goes to Claude unchanged.
   Events are the same (start → step → done, e.g. "Scrolled down (instant)"); the recorder logs
   `kind: "instant"` and `index.jsonl` gets `"instant": true`. Stop and user-input checks still apply.
@@ -155,6 +162,46 @@ Task lines on the session's stdin take optional fields (Dr Watson and the phone 
   `SCContentFilter` including just that app); no accessibility data is read from another front app;
   clicks/drags/hovers/scrolls outside its windows (or covered by another window), typing or keys while
   another app is in front, and opening any other app or URL are refused.
+
+## Model routing and fewer round trips (2026-12-17)
+
+- **Routing.** One warm session; before each request `Router.swift` (a local heuristic, µs) picks the fast
+  model (default Sonnet 5.5) or the strong one (default Opus 5.5) and switches with the stream-json control
+  request `{"type":"control_request","request":{"subtype":"set_model","model":…}}` (tested with claude
+  2.1.346: it applies from the next API call, mid-turn too, and the conversation carries over). Strong
+  when: 3+ lines or numbered steps, > 28 words, words like compare/summarize/write/reply/send/delete/figure
+  out/go through/logs, 2+ "then"s or 4+ sub-steps, two or more apps named, guide mode, or non-Latin script.
+  `sightd route-test ["request"]` shows the choice.
+- **Escalation.** A fast-model request goes to the strong model in the same conversation when it errors or
+  gives up ("couldn't…" → plus a short "continue with a different approach" message), makes more than 6
+  tool calls or repeats the same call, or two `expect`s fail. Never after a denial, Esc, or takeover.
+- `SIGHT_MODEL` still forces one model; `SIGHT_FAST_MODEL`, `SIGHT_STRONG_MODEL` change the pair;
+  `SIGHT_ROUTE=0` = strong model only. `index.jsonl` gets `model`, `api_model` (what actually answered),
+  `tier`, `route` and `escalated`; run.jsonl tasks get `model` and `route`, plus `escalate` records.
+- **Why Sonnet, not Haiku, as the fast model.** 6 tasks × 2 runs each (Calculator 58×73 by buttons,
+  System Settings → Displays, Chrome YouTube search, "what does the Calculator show", Chrome new tab →
+  github.com, Finder → Downloads), new prompt, instant commands off:
+
+  | model | success | total | round trips | think | think per round trip |
+  |---|---|---|---|---|---|
+  | Opus 5.5, old prompt (1 run) | 6/6 | 59.6 s | 20 | 27.2 s (46%) | 1.36 s |
+  | Haiku 5.5 | 12/12 | 56.5 s | 14.0 | 18.7 s | 1.33 s |
+  | Sonnet 5.5 | 12/12 | 52.4 s | 12.5 | 14.7 s | 1.18 s |
+  | Opus 5.5 | 12/12 | 52.2 s | 11.5 | 15.7 s | 1.36 s |
+
+  Time to first token is ~0.85 s for all three; it dominates. Haiku was no faster per round trip and made
+  extra ones (entered 65×93 and redid it; Chrome autocompleted github.com to another page). Opus writes
+  longer and thinks sometimes (+0.2 s per round trip). The rest of each total is tool time (Finder steps
+  take 14–20 s there: the tools process spends ~7 s capturing the "before" frame and ~6 s on the observe).
+- **Fewer round trips (prompt).** The planner is told to aim for one `steps` call plus the answer, to wrap
+  even a single open/click in `steps` when it needs to see the result (they don't return the screen), to
+  put checks on `expect` instead of wait_for + ask, to click by exact label before observing, not to
+  narrate, and to answer in one short sentence. Recorded runs showed open → observe pairs, wait_for →
+  ask double checks, and hover + screenshot loops over tab titles. Same 6 tasks, Opus: 20 → 11.5 round
+  trips, think 27.2 s → 15.7 s, 59.6 s → 52.2 s.
+- **Default config** (routing + instant commands), 7 tasks (+ a two-calculation request routed to Opus):
+  53.9 s, 8 round trips; the YouTube search, the github.com tab and Finder → Downloads ran instantly
+  (0.4–0.5 s each instead of 6–20 s).
 
 ## Training data (recorded locally)
 
@@ -264,10 +311,8 @@ scripts/   run.sh, install-agents.sh
   locate tie-breaker; `SIGHT_DEBUG=1` logs.
 - Eval: `sightd ask-eval eval/ask-eval.json` (format in `Eval.swift`); `SIGHT_EVAL_ONLY=<text>`
   and `SIGHT_EVAL_METHODS=a,b` narrow a run.
-- Agent: `SIGHT_CLAUDE` sets the `claude` path (default `~/.local/bin/claude`), and
-  `SIGHT_MODEL` (or `--model`) picks the Claude model. Each step costs about 1.2 s of planning,
-  so speed comes from fewer round trips (`steps`), not a smaller model. Sonnet timed the same
-  as the default on Calculator. Calculator: 22 s → 7 s; a YouTube search plus seek: 31 s → 15 s.
+- Agent: `SIGHT_CLAUDE` sets the `claude` path (default `~/.local/bin/claude`). Models: see "Model
+  routing" above. `SIGHT_EFFORT=low|medium|high` passes `--effort` (low measured no faster on Sonnet).
 - Typing uses real key codes for the current keyboard layout, with a unicode fallback for
   other characters, because SwiftUI fields (including Calculator) ignore unicode-only key events.
   `SIGHT_AUTO_CONFIRM=1` skips risk prompts, and is meant for tests only. Run

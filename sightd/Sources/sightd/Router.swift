@@ -5,8 +5,11 @@ import Foundation
 /// stream-json `set_model` control request (it applies from the next API call, mid-turn too, and the
 /// conversation carries over). A local heuristic, microseconds, no model call.
 ///   SIGHT_MODEL          force one model (no routing), as before
-///   SIGHT_FAST_MODEL     default claude-haiku-5-5
-///   SIGHT_STRONG_MODEL   default claude-sonnet-5-5
+///   SIGHT_FAST_MODEL     default claude-sonnet-5-5
+///   SIGHT_STRONG_MODEL   default claude-opus-5-5
+/// Defaults from the 2026-12-17 benchmark (6 tasks × 2 runs per model, see README): per round trip Haiku
+/// thought no faster than Sonnet (1.34 s vs 1.18 s; time to first token ~0.85 s for all three dominates)
+/// and made more round trips and mistakes; Opus took ~0.2 s longer per round trip (longer outputs).
 ///   SIGHT_ROUTE=0        no routing: always the strong model
 /// Escalation (see Agent.Session): a fast-model turn that errors, loops, or whose expects keep failing
 /// is handed to the strong model in the same conversation.
@@ -20,8 +23,8 @@ enum Router {
 
     static var env: [String: String] { ProcessInfo.processInfo.environment }
     static var forced: String? { env["SIGHT_MODEL"].flatMap { $0.isEmpty ? nil : $0 } }
-    static var fastModel: String { env["SIGHT_FAST_MODEL"].flatMap { $0.isEmpty ? nil : $0 } ?? "claude-haiku-5-5" }
-    static var strongModel: String { env["SIGHT_STRONG_MODEL"].flatMap { $0.isEmpty ? nil : $0 } ?? "claude-sonnet-5-5" }
+    static var fastModel: String { env["SIGHT_FAST_MODEL"].flatMap { $0.isEmpty ? nil : $0 } ?? "claude-sonnet-5-5" }
+    static var strongModel: String { env["SIGHT_STRONG_MODEL"].flatMap { $0.isEmpty ? nil : $0 } ?? "claude-opus-5-5" }
     static var enabled: Bool { env["SIGHT_ROUTE"] != "0" }
 
     static func model(_ t: Tier) -> String { t == .fast ? fastModel : strongModel }
