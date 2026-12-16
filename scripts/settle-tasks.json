@@ -1,0 +1,193 @@
+[
+ {
+  "name": "calc-buttons",
+  "setup": [
+   {
+    "tool": "open",
+    "app": "Calculator"
+   },
+   {
+    "tool": "observe"
+   }
+  ],
+  "steps": [
+   {
+    "tool": "click",
+    "label": "All Clear|Clear"
+   },
+   {
+    "tool": "click",
+    "label": "1"
+   },
+   {
+    "tool": "click",
+    "label": "2"
+   },
+   {
+    "tool": "click",
+    "label": "Multiply"
+   },
+   {
+    "tool": "click",
+    "label": "7"
+   },
+   {
+    "tool": "click",
+    "label": "Equals"
+   }
+  ],
+  "verify": {
+   "ax_text": "84"
+  }
+ },
+ {
+  "name": "calc-steps-expect",
+  "setup": [
+   {
+    "tool": "open",
+    "app": "Calculator"
+   },
+   {
+    "tool": "observe"
+   }
+  ],
+  "steps": [
+   {
+    "tool": "steps",
+    "observe_after": true,
+    "steps": [
+     {
+      "tool": "key",
+      "combo": "escape"
+     },
+     {
+      "tool": "type",
+      "text": "12*7="
+     }
+    ]
+   }
+  ],
+  "verify": {
+   "ax_text": "84"
+  }
+ },
+ {
+  "name": "settings-sidebar",
+  "setup": [
+   {
+    "tool": "open",
+    "app": "System Settings"
+   },
+   {
+    "tool": "observe"
+   }
+  ],
+  "steps": [
+   {
+    "tool": "click",
+    "label": "General"
+   },
+   {
+    "tool": "click",
+    "label": "Network"
+   },
+   {
+    "tool": "click",
+    "label": "Battery"
+   }
+  ],
+  "verify": {
+   "title": "Battery"
+  }
+ },
+ {
+  "name": "finder-downloads",
+  "setup": [],
+  "steps": [
+   {
+    "tool": "open",
+    "app": "Finder",
+    "url": "~/Downloads"
+   },
+   {
+    "tool": "key",
+    "combo": "cmd+shift+o"
+   },
+   {
+    "tool": "key",
+    "combo": "cmd+option+l"
+   }
+  ],
+  "verify": {
+   "title": "Downloads"
+  },
+  "teardown": [
+   {
+    "tool": "key",
+    "combo": "cmd+w",
+    "if_title": "Downloads"
+   }
+  ]
+ },
+ {
+  "name": "chrome-youtube-search",
+  "setup": [],
+  "steps": [
+   {
+    "tool": "open",
+    "app": "Google Chrome",
+    "url": "https://www.youtube.com"
+   },
+   {
+    "tool": "key",
+    "combo": "/"
+   },
+   {
+    "tool": "type",
+    "text": "lofi hip hop",
+    "submit": true
+   }
+  ],
+  "verify": {
+   "title": "lofi hip hop - YouTube",
+   "ax_contains": "lofi",
+   "min": 8
+  },
+  "teardown": [
+   {
+    "tool": "key",
+    "combo": "cmd+w",
+    "if_title": "- YouTube"
+   }
+  ]
+ },
+ {
+  "name": "chrome-youtube-waitfor",
+  "setup": [],
+  "steps": [
+   {
+    "tool": "open",
+    "app": "Google Chrome",
+    "url": "https://www.youtube.com/results?search_query=3blue1brown+neural+networks"
+   },
+   {
+    "tool": "wait_for",
+    "text": "Deep learning",
+    "timeout": 10
+   }
+  ],
+  "verify": {
+   "title": "3blue1brown",
+   "ax_text": "Search filters",
+   "ax_contains": "neural",
+   "min": 2
+  },
+  "teardown": [
+   {
+    "tool": "key",
+    "combo": "cmd+w",
+    "if_title": "- YouTube"
+   }
+  ]
+ }
+]

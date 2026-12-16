@@ -113,6 +113,12 @@ do {
         let a = args.count > 2 ? ((try? JSONSerialization.jsonObject(with: Data(args[2].utf8))) as? [String: Any] ?? [:]) : [:]
         let r = try await MCP.call(args[1], a, Operator(pipeline: pipeline))
         print(r.text + (r.imagePNGBase64 != nil ? "\n(+ image, \(r.imagePNGBase64!.count / 1024) KB base64)" : ""))
+    case "settle-probe":   // sightd settle-probe [app] [seconds]
+        await SettleBench.probe(app: args.count > 1 ? args[1] : nil, seconds: Double(args.count > 2 ? args[2] : "10") ?? 10)
+    case "settle-bench":   // sightd settle-bench <tasks.json> [runs]
+        guard args.count > 1 else { fail("usage: sightd settle-bench <tasks.json> [runs]") }
+        try await SettleBench.bench(file: args[1], runs: Int(args.count > 2 ? args[2] : "5") ?? 5, pipeline: pipeline)
+        SettleHistory.shared.flush()
     case "ask-eval":
         guard args.count > 1 else { fail("usage: sightd ask-eval <questions.json>") }
         try await AskEval.run(file: args[1], pipeline: pipeline)
