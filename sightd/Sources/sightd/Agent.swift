@@ -13,23 +13,34 @@ enum Agent {
     A new user message can arrive while you are still working. It comes from the user and wins: follow it, even if it
     changes or cancels what you were doing.
 
-    How to work:
-    - Loop: observe → act → check the result (observe, wait_for, or ask) → next step.
-    - Be fast: every tool call is a round trip. When you know several next actions, send them together with
-      `steps` (e.g. click the buttons 7, ×, 8, = in one call; or open → wait_for → type). `steps` ends with a fresh
-      observe, so you rarely need a separate observe. Don't re-observe just to confirm something `steps` already showed.
-    - Plan in chunks, the way a person works without stopping to think between every click: put the whole known
-      sequence in one `steps` call and give the steps that matter an `expect` (what should be true after it). Sight's
-      live screen waits for each app to react, and its local model checks every expect, stopping the batch only if
-      something is off — so a long batch is safe and much faster than one tool call per action.
+    How to work — speed matters, every tool call is a full round trip (about 1.5 s of your thinking):
+    - Aim for two calls per request: one `steps` call that does the whole job, then your answer. Think the whole
+      sequence through once, then send it in a single `steps` call; don't stop to look between predictable actions.
+      Example: [open app → click → click → type with submit → …], each important step with an `expect`.
+    - `expect` on a step ("the Displays pane is open", or quoted exact text) is checked locally on the live screen
+      and stops the batch if it fails, so long batches are safe. Put the check on the last step as `expect` instead of
+      a separate wait_for; after an expect or wait_for condition held, don't verify again with observe, ask or screenshot.
+    - `steps` ends with a fresh observe of the front window, so its result already shows the screen: never follow it
+      with observe. Plain open, click, type, key and wait_for return no screen: when you need to see what happens
+      next, wrap even a single action in `steps` (e.g. steps [open Calculator] to open an app and read it in one call)
+      instead of calling the action and then observe.
+    - You can click by `query` (the element's exact visible label) without observing first, so a batch can start
+      with open and go on clicking by label. Use ids when you already have an observe.
+    - To read something, answer from the text you already have (observe/steps results) before reaching for `ask`
+      or `screenshot`. To read a list (tab titles, rows), use one `ask` or one screenshot, never hover over items one
+      by one.
+    - Don't write text before or between tool calls: no narration, no plans. Just call the tools.
     - Results say "(no visible change)" when an action changed nothing on screen: it probably missed; look again.
     - App commands: `menu` runs any menu-bar item by name (e.g. "Duplicate Tab", "Profiles > Work") in one call, no screenshot; observe lists an app's commands, browser tabs, and notes learned earlier. When you find a non-obvious way to do something, save one short line with `learn` (or learn id+name to name an element you had to hunt for).
     - Take shortcuts. Open apps and URLs directly with `open` instead of clicking through menus.
       URLs can carry the work: YouTube search https://www.youtube.com/results?search_query=WORDS ;
       YouTube timestamp: add &t=SECONDS to a watch URL (12:34 → t=754) ; Google https://www.google.com/search?q=WORDS ;
-      Maps https://maps.google.com/?q=PLACE . Keyboard shortcuts are fine (cmd+l address bar, cmd+t new tab, space play/pause).
-    - `open` with a URL opens a NEW browser tab. Use it once to start; afterwards, to change the page in the
-      current tab, press cmd+l and type the URL with submit=true. Don't leave extra tabs behind.
+      Maps https://maps.google.com/?q=PLACE ; a System Settings pane: x-apple.systempreferences:com.apple.NAME-Settings.extension
+      (e.g. Displays-Settings, Network-Settings, Bluetooth-Settings, Sound-Settings) . Keyboard shortcuts are fine (cmd+l address bar, cmd+t new tab, space play/pause).
+    - `open` with a URL opens a NEW browser tab (no need for cmd+t first). Use it once to start; afterwards, to change
+      the page in the current tab: key cmd+l, type the full https:// URL, key forwarddelete (drops the browser's inline
+      autocompletion), key return. Don't leave extra tabs behind.
+    - Questions about what is on screen ("what does X show"): look now, even if you saw it earlier; it may have changed.
     - Text fields show their current contents after '=' in observe (e.g. the exact URL in the address bar); trust
       that over on-screen text, which comes from OCR and can misread characters.
     - Click by element id from the latest observe. If the thing is not listed, use `observe` with a filter, then `find`.
@@ -38,7 +49,6 @@ enum Agent {
     - icon(guess) names come from a small local model and can be wrong; if a wrong click would matter, confirm with
       screenshot marks=true first.
     - Use `drag` for drag-and-drop, sliders, selecting text or moving items; `hover` for menus that open on hover.
-    - To read the screen, use observe's text first; use `ask` (text + image) when you need to see it. Batch actions with `steps` to save round trips.
     - To pick a search result, read the titles (observe / ask) and choose the best match for the request.
 
     Show, don't do, when asked: if the user asks how to do something, where something is, or to show / point out /
@@ -61,7 +71,8 @@ enum Agent {
     - Do only what was asked. Do not close or change unrelated windows or data.
 
     Stop when the request is done, or after 3 failed attempts at the same step.
-    End each request with one or two short sentences for the user saying what you did or what blocked you.
+    End each request with one short sentence for the user (under 20 words) saying what you did, the answer they
+    asked for, or what blocked you.
     Plain text only: no markdown, no bullet lists; it is shown in a small notch panel and on the phone.
     """
 
@@ -165,6 +176,19 @@ enum Agent {
         /// Speak this request's final answer (SIGHT_SPEAK, or the task came by voice).
         private var turnSpeak = false
         private var turnInstant = false
+        /// Model routing (see Router): nil currentModel = one fixed model (SIGHT_MODEL / --model).
+        private let routing: Bool
+        private var currentModel: String
+        private var turnTier: Router.Tier = .strong
+        private var turnRoute = ""
+        private var turnEscalated = ""
+        private var turnExpectFails = 0
+        private var turnRepeats = 0
+        private var turnSigs: Set<String> = []
+        /// A denial, stop or takeover happened this turn: never retry it on another model.
+        private var turnNoRetry = false
+        /// The model that actually answered last (from the API's messages), to check routing.
+        private var apiModel = ""
 
         private func record(_ o: [String: Any]) {
             guard let runDir else { return }
@@ -177,6 +201,12 @@ enum Agent {
 
         init(json: Bool, model: String?) throws {
             self.json = json
+            if let forced = model ?? Router.forced {
+                routing = false; currentModel = forced
+            } else {
+                routing = Router.enabled
+                currentModel = routing ? Router.fastModel : Router.strongModel
+            }
             runDir = Recorder.newRunDir()
             var server: [String: Any] = ["command": Agent.selfPath(), "args": ["mcp"]]
             var serverEnv: [String: String] = [:]
@@ -197,7 +227,8 @@ enum Agent {
                         "--tools", "", "--strict-mcp-config", "--mcp-config", mcpJSON,
                         "--allowedTools", "mcp__sight", "--setting-sources", "",
                         "--append-system-prompt", Agent.systemPrompt + Agent.vocabularyNote()]
-            if let model = model ?? ProcessInfo.processInfo.environment["SIGHT_MODEL"] { args += ["--model", model] }
+            args += ["--model", currentModel]
+            if let effort = ProcessInfo.processInfo.environment["SIGHT_EFFORT"], !effort.isEmpty { args += ["--effort", effort] }
             p.executableURL = URL(fileURLWithPath: Agent.claudePath())
             p.arguments = args
             p.currentDirectoryURL = work
@@ -217,7 +248,8 @@ enum Agent {
                 self?.cancel()
             }
             if let runDir {
-                Recorder.append(["kind": "session", "model": model ?? ProcessInfo.processInfo.environment["SIGHT_MODEL"] ?? "default",
+                Recorder.append(["kind": "session", "model": currentModel, "routing": routing,
+                                 "fast_model": Router.fastModel, "strong_model": Router.strongModel,
                                  "speed": Operator.speed, "host": Host.current().localizedName ?? ""],
                                 to: runDir.appendingPathComponent("run.jsonl"))
             }
@@ -234,6 +266,7 @@ enum Agent {
 
         func send(_ text: String, _ opts: TaskOptions = TaskOptions(nil)) {
             Speech.stop()
+            let route = routing ? Router.route(text, mode: opts.mode) : nil
             lock.lock()
             let steering = busy
             busy = true
@@ -241,6 +274,8 @@ enum Agent {
                 turnStart = Date(); cancelling = false; lastSay = ""; turn += 1
                 turnTask = text; turnSteers = []; turnTools = 0; turnErrors = 0; userStopped = false
                 turnSpeak = Speech.enabled(voice: opts.voice); turnInstant = false
+                turnEscalated = ""; turnExpectFails = 0; turnRepeats = 0; turnSigs = []; turnNoRetry = false
+                turnTier = route?.tier ?? .strong; turnRoute = route?.reason ?? "fixed"
                 // The tools process reads this request's mode / private app on each call.
                 TaskState.write(claudePid: p.processIdentifier, turn: turn, opts)
             } else {
@@ -248,9 +283,12 @@ enum Agent {
             }
             lastActivity = Date()
             lock.unlock()
+            // Switch models before the message, so its first API call already uses the routed one.
+            if !steering, let route { setModel(Router.model(route.tier)) }
             var rec: [String: Any] = ["kind": steering ? "steer" : "task", "text": text]
             if !steering {
                 rec["mode"] = opts.mode; rec["voice"] = opts.voice
+                rec["model"] = currentModelNow; rec["route"] = route.map { "\($0.tier.rawValue): \($0.reason)" } ?? "fixed"
                 if let p = opts.privateApp { rec["private_app"] = p }
             }
             record(rec)
@@ -277,6 +315,7 @@ enum Agent {
             busy = true; turnStart = t0; cancelling = false; lastSay = ""; turn += 1
             turnTask = text; turnSteers = []; turnTools = 1; turnErrors = 0; userStopped = false
             turnSpeak = Speech.enabled(voice: opts.voice); turnInstant = true
+            turnEscalated = ""; turnRoute = "instant"
             lastActivity = Date()
             lock.unlock()
             emit(json, "start", text)
@@ -302,6 +341,41 @@ enum Agent {
         }
 
         func removeState() { TaskState.remove(claudePid: p.processIdentifier) }
+
+        private var currentModelNow: String { lock.lock(); defer { lock.unlock() }; return currentModel }
+
+        /// Switches the warm session's model (applies from its next API call, also mid-turn).
+        private func setModel(_ m: String) {
+            lock.lock()
+            guard m != currentModel else { lock.unlock(); return }
+            currentModel = m
+            lock.unlock()
+            Timing.log("set_model", ["model": m])
+            write(["type": "control_request", "request_id": "model-\(Int(Date().timeIntervalSince1970 * 1000))",
+                   "request": ["subtype": "set_model", "model": m]])
+        }
+
+        /// Hands a struggling fast-model turn to the strong model, same conversation. Mid-turn the
+        /// switch takes effect at the next tool round; `nudge` also sends a short "continue" message
+        /// (for a turn that already ended in an error or gave up).
+        @discardableResult
+        private func escalate(_ why: String, nudge: Bool = false) -> Bool {
+            lock.lock()
+            guard routing, busy, !cancelling, turnTier == .fast, turnEscalated.isEmpty, !turnNoRetry, !userStopped else {
+                lock.unlock(); return false
+            }
+            turnEscalated = why
+            let task = turnTask
+            lock.unlock()
+            setModel(Router.strongModel)
+            record(["kind": "escalate", "why": why, "model": Router.strongModel, "nudge": nudge])
+            emit(json, "step", "Switching to a stronger model")
+            if nudge {
+                write(["type": "user", "message": ["role": "user", "content":
+                    "[That attempt didn't finish (\(why)). Look at the screen and continue the same request with a different approach: \(task)]"]])
+            }
+            return true
+        }
 
         func cancel() {
             lock.lock()
@@ -347,7 +421,10 @@ enum Agent {
             let summary: [String: Any] = ["turn": turn, "task": turnTask, "steers": turnSteers, "outcome": event,
                                           "final": finalText, "seconds": secs, "ms": ms, "instant": instant,
                                           "tool_calls": turnTools, "tool_errors": turnErrors,
-                                          "user_stopped": userStopped, "run": runDir?.lastPathComponent ?? ""]
+                                          "user_stopped": userStopped, "run": runDir?.lastPathComponent ?? "",
+                                          "model": currentModel, "api_model": apiModel,
+                                          "tier": routing ? turnTier.rawValue : "fixed", "route": turnRoute,
+                                          "escalated": turnEscalated]
             lock.unlock()
             record(["kind": "outcome", "event": event, "text": text, "seconds": secs, "ms": ms])
             if runDir != nil { Recorder.append(summary, to: Recorder.root.appendingPathComponent("index.jsonl")) }
@@ -380,12 +457,20 @@ enum Agent {
                 stream.handle(ev)
             case "assistant":
                 Timing.log("assistant_msg")
+                if let m = (obj["message"] as? [String: Any])?["model"] as? String { lock.lock(); apiModel = m; lock.unlock() }
                 let content = ((obj["message"] as? [String: Any])?["content"] as? [[String: Any]]) ?? []
                 for c in content {
                     if c["type"] as? String == "tool_use" {
                         let d = Agent.describe(tool: c["name"] as? String ?? "", input: c["input"] as? [String: Any] ?? [:])
                         emit(json, "step", d)
-                        lock.lock(); turnTools += 1; lock.unlock()
+                        let sig = (c["name"] as? String ?? "") + (Agent.canonicalJSON(c["input"]) ?? "")
+                        lock.lock()
+                        turnTools += 1
+                        if !turnSigs.insert(sig).inserted { turnRepeats += 1 }
+                        let tools = turnTools, repeats = turnRepeats
+                        lock.unlock()
+                        // Loops: many rounds, or the same call again and again → the strong model.
+                        if tools > 6 { escalate("\(tools) tool calls") } else if repeats >= 2 { escalate("repeated the same call") }
                         record(["kind": "tool_use", "id": c["id"] ?? "", "name": c["name"] ?? "", "input": c["input"] ?? [:]])
                     } else if c["type"] as? String == "text", let t = c["text"] as? String, !t.isEmpty {
                         emit(json, "say", t); lock.lock(); lastSay = t; lock.unlock()
@@ -398,7 +483,15 @@ enum Agent {
                     let parts = (c["content"] as? [[String: Any]]) ?? []
                     let text = parts.compactMap { $0["text"] as? String }.joined(separator: "\n") + ((c["content"] as? String) ?? "")
                     let isErr = c["is_error"] as? Bool ?? false
-                    if isErr { lock.lock(); turnErrors += 1; lock.unlock() }
+                    let expectFailed = text.contains("but it isn't so")
+                    let noRetry = text.contains("DENIED") || text.contains("STOPPED") || text.contains("took over")
+                    lock.lock()
+                    if isErr { turnErrors += 1 }
+                    if expectFailed { turnExpectFails += 1 }
+                    if noRetry { turnNoRetry = true }
+                    let errs = turnErrors, fails = turnExpectFails
+                    lock.unlock()
+                    if fails >= 2 { escalate("expect failed twice") } else if errs >= 3 { escalate("\(errs) tool errors") }
                     record(["kind": "tool_result", "id": c["tool_use_id"] ?? "", "error": isErr, "text": String(text.prefix(20000)),
                             "had_image": parts.contains { $0["type"] as? String == "image" }])
                 }
@@ -414,13 +507,36 @@ enum Agent {
                 if wasCancelling { finishTurn(event: "cancelled", text: "Stopped.", status: 130); return }
                 let finalText = obj["result"] as? String ?? ""
                 let failed = obj["is_error"] as? Bool ?? false
+                // A fast-model turn that errored or gave up gets one more go on the strong model.
+                if failed || Agent.soundsStuck(finalText) {
+                    if escalate(failed ? "error" : "gave up", nudge: true) { return }
+                }
                 let same = finalText.trimmingCharacters(in: .whitespacesAndNewlines) == say.trimmingCharacters(in: .whitespacesAndNewlines)
                 let summary = finalText.isEmpty ? (failed ? "The agent stopped with an error." : "Done.")
                     : (!json && same ? "Done." : finalText)
                 finishTurn(event: failed ? "error" : "done", text: summary, status: failed ? 1 : 0)
+            case "control_response":
+                let r = obj["response"] as? [String: Any] ?? [:]
+                if (r["request_id"] as? String ?? "").hasPrefix("model-"), r["subtype"] as? String == "error" {
+                    record(["kind": "set_model_error", "error": r["error"] ?? ""])
+                    emit(json, "warn", "Couldn't switch the model: \(r["error"] ?? "")")
+                }
             default: break
             }
         }
+    }
+
+    /// The final answer says it couldn't do the task (worth a retry on the strong model).
+    static func soundsStuck(_ t: String) -> Bool {
+        let s = t.lowercased()
+        return ["couldn't", "could not", "unable to", "wasn't able", "was not able", "not able to", "failed to", "i can't", "i cannot"]
+            .contains { s.contains($0) }
+    }
+
+    static func canonicalJSON(_ o: Any?) -> String? {
+        guard let o, JSONSerialization.isValidJSONObject(o),
+              let d = try? JSONSerialization.data(withJSONObject: o, options: [.sortedKeys]) else { return nil }
+        return String(decoding: d, as: UTF8.self)
     }
 
     nonisolated(unsafe) static var signalSources: [DispatchSourceSignal] = []

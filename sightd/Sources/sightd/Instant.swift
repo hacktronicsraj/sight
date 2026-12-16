@@ -24,6 +24,14 @@ enum Instant {
         case mute(Bool)
         case open(String)              // installed app, exact name
         case switchTo(String)          // running or installed app, exact name
+        case reload(hard: Bool)        // browsers: cmd+r / cmd+shift+r
+        case newWindow(privately: Bool) // browsers and Finder: cmd+n / cmd+shift+n
+        case closeWindow               // browsers cmd+shift+w; Finder & simple utility apps cmd+w (never quit)
+        case navigate(String, app: String?)  // a clear URL/domain in the current tab: cmd+l, type, Return
+        case openURL(String, app: String?)   // a URL in a new tab (front browser, the named one, or the default)
+        case find(String)              // cmd+f and type (browsers, Preview, TextEdit)
+        case media(Int32)              // media key (play/pause 16, next 17, previous 18) when Spotify/Music runs
+        case folder(String)            // a standard folder in Finder (~/Downloads …)
     }
 
     struct Command: Equatable {
@@ -62,6 +70,7 @@ enum Instant {
 
     /// Phrase → command, or nil (→ the model). `apps` resolves app names (exact, case-insensitive).
     static func parse(_ text: String, apps: (String) -> String? = { installedApp($0) }) -> Command? {
+        if let c = parseWeb(text) { return c }
         let s = normalize(text)
         guard !s.isEmpty, s.count <= 60 else { return nil }
         let goTo = "(?:go to |switch to |move to |go back to |switch back to )?(?:the )?"
@@ -77,6 +86,12 @@ enum Instant {
 
         // Scrolling.
         let amount = "(?: (a bit|a little|a little bit|slightly|a tiny bit|a touch|a lot|a bunch|more|some more|a bit more|a little more|further))?"
+        if let g = m(s, "scroll (down|up)(?: the page)? (two|2|three|3|four|4|five|5) times") {
+            let up = g[1] == "up"
+            let n = ["two": 2, "2": 2, "three": 3, "3": 3, "four": 4, "4": 4, "five": 5, "5": 5][g[2]] ?? 1
+            return .init(name: up ? "scroll-up" : "scroll-down", action: .scroll(up: up, lines: 10 * n),
+                         step: "Scrolling \(up ? "up" : "down") ×\(n)", done: "Scrolled \(up ? "up" : "down")")
+        }
         if let g = m(s, "(?:scroll|go) (down|up)" + amount) ?? m(s, "scroll (down|up) the page" + amount) {
             let up = g[1] == "up"
             let a = g[2]
@@ -130,12 +145,140 @@ enum Instant {
             return .init(name: "zoom-reset", action: .zoom("cmd+0"), step: "Pressing ⌘0", done: "Zoom reset")
         }
 
+        // Browser pages and windows.
+        if let g = m(s, "(hard )?(?:reload|refresh)(?: (?:the |this )?(?:page|tab|website|site))?") {
+            let hard = !g[1].isEmpty
+            return .init(name: hard ? "hard-reload" : "reload", action: .reload(hard: hard), step: hard ? "Pressing ⌘⇧R" : "Pressing ⌘R", done: "Reloaded")
+        }
+        if let g = m(s, "(?:open |make |create )?(?:a )?new (incognito |private )?window") {
+            let priv = !g[1].isEmpty
+            return .init(name: priv ? "new-private-window" : "new-window", action: .newWindow(privately: priv),
+                         step: priv ? "Pressing ⌘⇧N" : "Pressing ⌘N", done: priv ? "Opened a private window" : "Opened a new window")
+        }
+        if m(s, "close (?:this |the |current |the current )?window") != nil {
+            return .init(name: "close-window", action: .closeWindow, step: "Closing the window", done: "Closed the window")
+        }
+        // Find on the page: "find pricing", "find refund policy on this page", "search this page for X".
+        if let g = m(s, "(?:find|search for|look for) (.+?) (?:on|in) (?:this|the) (?:page|document|pdf)|(?:search|find in) (?:this|the) (?:page|document) for (.+)|find on (?:the )?page (.+)|find (.+)") {
+            let explicit = g[4].isEmpty
+            let what = [g[1], g[2], g[3], g[4]].first { !$0.isEmpty } ?? ""
+            let w = what.split(separator: " ")
+            let stop: Set<String> = ["the", "a", "an", "my", "me", "out", "where", "how", "what", "which", "all", "some", "any", "and", "to",
+                                     "for", "in", "on", "near", "from", "with", "about", "it", "this", "that", "files", "file", "folder"]
+            let okLen = explicit ? w.count <= 6 : w.count <= 3
+            if okLen, !w.isEmpty, explicit || !w.contains(where: { stop.contains(String($0)) }) {
+                return .init(name: "find", action: .find(what), step: "Finding \"\(what)\" on the page", done: "Searching the page for \"\(what)\"")
+            }
+        }
+
+        // Music (Spotify / Music, by media key: no focus change).
+        if m(s, "(?:play|pause|resume|unpause) (?:the )?(?:spotify|music on spotify|spotify music)|spotify (?:play|pause|resume)") != nil {
+            return .init(name: "media-playpause", action: .media(16), step: "Play/pause", done: "Play/pause toggled")
+        }
+        if m(s, "(?:play |go to |skip to )?(?:the )?next (?:song|track)(?: on spotify)?|skip (?:this |the )?(?:song|track)") != nil {
+            return .init(name: "media-next", action: .media(17), step: "Next track", done: "Next track")
+        }
+        if m(s, "(?:play |go to |go back to )?(?:the )?(?:previous|prev|last) (?:song|track)(?: on spotify)?|go back a (?:song|track)") != nil {
+            return .init(name: "media-previous", action: .media(18), step: "Previous track", done: "Previous track")
+        }
+
+        // Standard folders in Finder.
+        if let g = m(s, "(?:in finder )?(?:open|show|go to|show me)(?: up)?(?: my| the)? (downloads|documents|desktop|applications|home|pictures|movies|music)(?: folder)?(?: in finder)?"),
+           s.contains("folder") || s.contains("finder") || g[1] == "downloads" || g[1] == "documents" {
+            let name = g[1].prefix(1).uppercased() + g[1].dropFirst()
+            return .init(name: "folder:\(name)", action: .folder(g[1] == "home" ? "" : name), step: "Opening \(name) in Finder", done: "Opened \(name)")
+        }
+
         // Apps (exact names only).
         if let g = m(s, "(?:open|launch|start)(?: up)? (?:the )?(.+?)(?: app)?"), let app = apps(g[1]) {
             return .init(name: "open:\(app)", action: .open(app), step: "Opening \(app)", done: "Opened \(app)")
         }
         if let g = m(s, "(?:switch|go|change|jump)(?: back| over)? to (?:the )?(.+?)(?: app)?"), let app = apps(g[1]) {
             return .init(name: "switch:\(app)", action: .switchTo(app), step: "Switching to \(app)", done: "Switched to \(app)")
+        }
+        return nil
+    }
+
+    /// Light normalization that keeps URLs intact (dots, slashes, dashes).
+    static func normalizeKeepingURLs(_ text: String) -> String {
+        var s = text.lowercased().replacingOccurrences(of: "’", with: "'")
+        s = s.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+        s = s.replacingOccurrences(of: " dot com", with: ".com").replacingOccurrences(of: " dot org", with: ".org")
+            .replacingOccurrences(of: " dot net", with: ".net").replacingOccurrences(of: " dot io", with: ".io")
+        let edge = CharacterSet(charactersIn: ".,!?;:\"“”() ")
+        var changed = true
+        while changed {
+            changed = false
+            let t = s.trimmingCharacters(in: edge)
+            if t != s { s = t; changed = true }
+            for p in prefixes where s.hasPrefix(p) { s.removeFirst(p.count); changed = true }
+            for x in suffixes where s.hasSuffix(x) { s.removeLast(x.count); changed = true }
+        }
+        return s.replacingOccurrences(of: ", ", with: " ")
+    }
+
+    /// A clear URL or domain ("youtube.com", "github.com/apple", "https://example.org/x"); nil otherwise.
+    static func cleanURL(_ u: String) -> String? {
+        let tlds = "com|org|net|io|dev|ai|app|co|in|gov|edu|me|tv|uk|us|so|gg|xyz|info|news|tech|sh|fm|ly|to|be|de|fr|jp|ca|au|nl|es|it|ch|se|eu|cloud|site|page|blog"
+        guard let g = m(u, "(https?://)?((?:[a-z0-9-]+\\.)+(?:" + tlds + "))(/[^\\s]*)?") else { return nil }
+        return (g[1].isEmpty ? "https://" : g[1]) + g[2] + g[3]
+    }
+
+    private static func browserName(_ b: String) -> String? {
+        switch b {
+        case "chrome", "google chrome": return "Google Chrome"
+        case "safari": return "Safari"
+        case "arc": return "Arc"
+        case "firefox": return "Firefox"
+        case "brave", "brave browser": return "Brave Browser"
+        case "edge", "microsoft edge": return "Microsoft Edge"
+        default: return nil
+        }
+    }
+
+    /// URLs and web searches, matched on text that keeps dots: "go to youtube.com", "open github.com in safari",
+    /// "search lofi on youtube", "google best pizza", "open youtube and search for jazz".
+    static func parseWeb(_ text: String) -> Command? {
+        var s = normalizeKeepingURLs(text)
+        guard !s.isEmpty, s.count <= 120 else { return nil }
+        let inBrowser = "(?:google chrome|chrome|safari|arc|firefox|brave|edge)"
+        var app: String?
+        if let g = m(s, "in (" + inBrowser + ") (.+)") { app = browserName(g[1]); s = g[2] }
+        if let g = m(s, "(.+) (?:in|on|using) (" + inBrowser + ")") { app = browserName(g[2]); s = g[1] }
+        // Searches.
+        func searchURL(_ engine: String, _ q: String) -> Command? {
+            let q = q.trimmingCharacters(in: .whitespaces)
+            let words = q.split(separator: " ")
+            guard !words.isEmpty, words.count <= 10 else { return nil }
+            // Compound requests ("cats and open the first one", "x then y") go to the model.
+            if m(q, ".*\\b(?:then|and (?:open|click|play|tell|show|read|go|select|pick|watch|listen|download|send|copy|save|start|summari[sz]e))\\b.*") != nil { return nil }
+            var allowed = CharacterSet.urlQueryAllowed; allowed.remove(charactersIn: "&+=?#")
+            let enc = (q.addingPercentEncoding(withAllowedCharacters: allowed) ?? q).replacingOccurrences(of: "%20", with: "+")
+            let url = engine == "youtube" ? "https://www.youtube.com/results?search_query=" + enc : "https://www.google.com/search?q=" + enc
+            let site = engine == "youtube" ? "YouTube" : "Google"
+            return .init(name: "search:\(engine)", action: .openURL(url, app: app), step: "Searching \(site) for \"\(q)\"",
+                         done: "Searched \(site) for \"\(q)\"")
+        }
+        let eng = "(google|youtube)"
+        if let g = m(s, "(?:search|look up|find)(?: for)? (.+?) on " + eng + "(?:\\.com)?") { return searchURL(g[2], g[1]) }
+        if let g = m(s, "(?:search|look up)(?: on)? " + eng + "(?:\\.com)? for (.+)") { return searchURL(g[1], g[2]) }
+        if let g = m(s, eng + "(?:\\.com)? search(?: for)? (.+)") { return searchURL(g[1], g[2]) }
+        if let g = m(s, "(?:open|go to) " + eng + "(?:\\.com)? and search(?: for)? (.+)") { return searchURL(g[1], g[2]) }
+        let products: Set<String> = ["chrome", "docs", "drive", "maps", "sheets", "calendar", "meet", "photos", "translate", "slides",
+                                     "keep", "news", "earth", "classroom", "scholar", "analytics", "cloud", "home", "play", "pay",
+                                     "lens", "gemini", "mail", "it", "that", "this", "account", "search", "flights", "forms", "sites"]
+        if let g = m(s, "google (.+)"), let first = g[1].split(separator: " ").first, !products.contains(String(first)) {
+            return searchURL("google", g[1])
+        }
+        // URLs: "go to X" navigates the current tab of the front browser; "open X" opens a new tab.
+        if let g = m(s, "(?:go to|navigate to|take me to|visit|load|browse to|head to)(?: the)?(?: website| site| page)? (\\S+)"),
+           let url = cleanURL(g[1]) {
+            return .init(name: "go-to-url", action: .navigate(url, app: app), step: "Going to \(g[1])", done: "Went to \(g[1])")
+        }
+        if let g = m(s, "(?:open|launch|pull up|bring up)(?: up)?(?: the)?(?: website| site| page)? (\\S+)(?: in a new tab| in new tab)?|(?:open )?(?:a )?new tab (?:and |then )?(?:go to|open|load) (\\S+)"),
+           let url = cleanURL(g[1].isEmpty ? g[2] : g[1]) {
+            let shown = g[1].isEmpty ? g[2] : g[1]
+            return .init(name: "open-url", action: .openURL(url, app: app), step: "Opening \(shown)", done: "Opened \(shown)")
         }
         return nil
     }
@@ -177,6 +320,9 @@ enum Instant {
                                         "Vivaldi", "Opera", "Chromium", "Orion", "Zen", "Dia", "Safari Technology Preview"]
     static let mediaApps: Set<String> = ["Music", "Spotify", "TV", "Podcasts", "QuickTime Player", "IINA", "VLC"]
     static let historyApps: Set<String> = ["Finder", "System Settings", "App Store", "Tips", "Help Viewer"]
+    /// Apps where cmd+w closes just the window and can't lose work.
+    static let closeWindowApps: Set<String> = ["Finder", "System Settings", "Calculator", "Preview", "App Store", "Activity Monitor",
+                                               "Dictionary", "Font Book", "Tips", "Help Viewer", "System Information"]
 
     enum Outcome { case done(String), stopped, error(String) }
 
@@ -225,7 +371,33 @@ enum Instant {
             combo = k
         case .scroll:
             guard frontWindowBounds(front) != nil else { return nil }
-        case .volume, .mute, .open, .switchTo: break
+        case .reload(let hard):
+            guard browsers.contains(app) else { return nil }
+            combo = hard ? "cmd+shift+r" : "cmd+r"
+        case .newWindow(let priv):
+            if priv {
+                guard ["Google Chrome", "Chrome", "Safari", "Brave Browser", "Microsoft Edge", "Arc", "Vivaldi", "Chromium"].contains(app) else { return nil }
+                combo = "cmd+shift+n"
+            } else {
+                guard browsers.contains(app) || app == "Finder" else { return nil }
+                combo = "cmd+n"
+            }
+        case .closeWindow:
+            if browsers.contains(app) { combo = "cmd+shift+w" }
+            else if closeWindowApps.contains(app) { combo = "cmd+w" }
+            else { return nil }
+            guard frontWindowBounds(front) != nil else { return nil }
+        case .navigate(_, let want):
+            // Only into a browser that's in front (or the one named, if it is in front); else open a new tab.
+            if browsers.contains(app), want == nil || want == app { combo = "cmd+l" }
+        case .openURL: break
+        case .find:
+            guard browsers.contains(app) || ["Preview", "TextEdit"].contains(app) else { return nil }
+            combo = "cmd+f"
+        case .media:
+            // Only when a music app runs (else the key may launch Music); never touches focus.
+            guard NSWorkspace.shared.runningApplications.contains(where: { ["Spotify", "Music"].contains($0.localizedName ?? "") }) else { return nil }
+        case .volume, .mute, .open, .switchTo, .folder: break
         }
         return Prepared(command: c, combo: combo, front: front)
     }
@@ -251,6 +423,27 @@ enum Instant {
                 Actions.scroll(x: b.midX, y: b.midY, dx: 0, dy: up ? -lines : lines)
             case .volume(let up):
                 mediaKey(up ? 0 : 1)   // NX_KEYTYPE_SOUND_UP / _DOWN
+            case .media(let k):
+                mediaKey(k)
+            case .folder(let name):
+                let home = FileManager.default.homeDirectoryForCurrentUser
+                let path = name == "Applications" ? "/Applications" : (name.isEmpty ? home : home.appendingPathComponent(name)).path
+                try Actions.open(app: "Finder", url: path)
+            case .navigate(let url, let app):
+                if p.combo != nil {
+                    try Actions.key("cmd+l"); usleep(80_000)
+                    Actions.type(url.hasPrefix("https://") ? String(url.dropFirst(8)) : url)
+                    try Actions.key("forwarddelete")   // drop an inline autocompletion
+                    try Actions.key("return")
+                } else {
+                    try Actions.open(app: app ?? defaultBrowserIfRunningFront(p.front), url: url)
+                }
+            case .openURL(let url, let app):
+                try Actions.open(app: app ?? defaultBrowserIfRunningFront(p.front), url: url)
+            case .find(let what):
+                try Actions.key("cmd+f"); usleep(150_000)
+                try Actions.key("cmd+a")   // replace an earlier search
+                Actions.type(what)
             case .mute(let on):
                 try osascript("set volume output muted \(on)")
             case .open(let a), .switchTo(let a):
@@ -270,6 +463,12 @@ enum Instant {
     }
 
     // MARK: helpers
+
+    /// The front app if it's a browser (so a URL opens there, not in another default browser).
+    static func defaultBrowserIfRunningFront(_ front: NSRunningApplication?) -> String? {
+        guard let n = front?.localizedName, browsers.contains(n) else { return nil }
+        return n
+    }
 
     /// Front window frame (global points, top-left origin) of the front app, from the window server.
     static func frontWindowBounds(_ app: NSRunningApplication?) -> CGRect? {
@@ -344,7 +543,7 @@ enum Instant {
             ("close this tab", "close-tab"), ("Close tab", "close-tab"), ("go back", "back"), ("Back.", "back"),
             ("go forward", "forward"), ("scroll down", "scroll-down"), ("Scroll down a bit.", "scroll-down"),
             ("can you scroll up a little", "scroll-up"), ("scroll to the top", "scroll-top"), ("go to the bottom of the page", "scroll-bottom"),
-            ("scroll all the way down", "scroll-bottom"), ("page down", "page-down"), ("Page up.", "page-up"),
+            ("scroll all the way down", "scroll-bottom"), ("scroll down three times", "scroll-down"), ("page down", "page-down"), ("Page up.", "page-up"),
             ("pause", "play-pause"), ("Pause the video.", "play-pause"), ("play", "play-pause"), ("resume", "play-pause"),
             ("volume up", "volume-up"), ("turn the volume down", "volume-down"), ("Louder.", "volume-up"), ("mute", "mute"),
             ("unmute", "unmute"), ("undo", "undo"), ("Undo that.", "undo"), ("copy", "copy"), ("paste it", "paste"),
@@ -354,11 +553,31 @@ enum Instant {
             ("zoom in", "zoom-in"), ("Zoom out.", "zoom-out"), ("can you zoom in please", "zoom-in"),
             // Negatives: these must reach the model.
             ("scroll down to the comments and reply", nil), ("scroll down until you see the pricing", nil),
-            ("open chrome and search for cats", nil), ("open chrome", nil), ("open my downloads folder", nil),
-            ("close the window", nil), ("close safari", nil), ("quit safari", nil), ("go back and click the second link", nil),
+            ("open chrome and search for cats", nil), ("open chrome", nil),
+            ("close safari", nil), ("quit safari", nil), ("go back and click the second link", nil),
             ("pause for a second then play the next one", nil), ("play the next video", nil), ("play some jazz", nil),
             ("copy this link and paste it in notes", nil), ("next", nil), ("what's on the screen", nil),
             ("search for scroll down", nil), ("go to youtube", nil), ("open a new tab and go to gmail", nil),
+            ("reload", "reload"), ("Refresh the page.", "reload"), ("hard refresh", "hard-reload"), ("new window", "new-window"),
+            ("open a new incognito window", "new-private-window"), ("close the window", "close-window"), ("close this window", "close-window"),
+            ("go to youtube.com", "go-to-url"), ("Go to github.com/apple.", "go-to-url"), ("take me to news.ycombinator.com", "go-to-url"),
+            ("go to youtube dot com", "go-to-url"), ("open github.com", "open-url"), ("open youtube.com in safari", "open-url"),
+            ("In Chrome open a new tab and go to github.com", "open-url"), ("open a new tab and go to https://example.org/x", "open-url"),
+            ("search lofi hip hop on youtube", "search:youtube"), ("search youtube for 3blue1brown", "search:youtube"),
+            ("In Google Chrome open youtube.com and search for lofi hip hop", "search:youtube"), ("google best pizza near me", "search:google"),
+            ("search for weather in delhi on google", "search:google"), ("youtube search jazz piano", "search:youtube"),
+            ("find pricing", "find"), ("find refund policy on this page", "find"), ("search this page for shipping", "find"),
+            ("pause spotify", "media-playpause"), ("play spotify", "media-playpause"), ("next song", "media-next"), ("skip this song", "media-next"),
+            ("previous track", "media-previous"), ("play the previous song", "media-previous"),
+            ("In Finder open the Downloads folder", "folder:Downloads"), ("open my downloads folder", "folder:Downloads"), ("open downloads", "folder:Downloads"), ("show my desktop folder", "folder:Desktop"),
+            // More negatives.
+            ("close all windows", nil), ("close the app", nil), ("quit chrome", nil), ("reload the page and click login", nil),
+            ("go to youtube.com and play the first video", nil), ("search youtube for cats and play the first one", nil),
+            ("search google for flights then book the cheapest", nil), ("go to my profile", nil), ("go to settings", nil),
+            ("go to the file readme.md", nil), ("find the cheapest flight to delhi", nil), ("find my iphone", nil),
+            ("find a restaurant near me", nil), ("find out what this error means", nil), ("skip", nil), ("skip the ad", nil),
+            ("google docs", nil), ("google chrome", nil), ("open google maps", nil), ("next", nil), ("open music", nil),
+            ("open the music folder and play a song", nil), ("open github.com and sign in", nil), ("stop the music", nil),
             ("undo the last three changes in the document", nil), ("turn on dark mode", nil), ("zoom in on the chart", nil),
         ]
         var fails = 0
