@@ -165,7 +165,7 @@ final class Operator {
         }
         guard let t = c.target else { return Result(text: "not found: \(q)") }
         let id = max(nextID, (lastElements.keys.max() ?? 0) + 1); nextID = id + 1
-        lastElements[id] = Located(text: t.label, role: nil, box: t.box, source: t.source)
+        lastElements[id] = Located(text: t.label, role: nil, box: t.box, source: t.source, axElement: t.source == "ax" ? t.axElement : nil)
         return Result(text: "[\(id)] \"\(t.label.prefix(70))\" @(\(Int(t.x)),\(Int(t.y))) confidence \(String(format: "%.2f", t.confidence)) via \(t.source)")
     }
 
@@ -220,11 +220,40 @@ final class Operator {
 
     /// Wait for the app to react (screen settles), then prefetch. Returns a note for the planner.
     private func settled(_ t0: Date, atLeast: Double = 0.15, quiet: Double = 0.3, max: Double = 2.5, fallback: Double) async -> String {
+        await settleState(t0, atLeast: atLeast, quiet: quiet, max: max, fallback: fallback).note
+    }
+
+    /// Settle after a background (AX) action. The live screen is coarse (a 40×26 grid of the
+    /// display), and an AX press shows no pressed-button flash, so a small change (one digit) can
+    /// go unseen; the window's accessibility fingerprint is checked too. `before` = digest taken
+    /// just before the action.
+    private func settleAX(_ t0: Date, window: AXUIElement?, before: Int?, max: Double = 2.5, fallback: Double) async -> (note: String, noChange: Bool) {
+        guard LiveScreen.shared.running, let window, let before else {
+            return await settleState(t0, max: max, fallback: fallback)
+        }
+        while Date().timeIntervalSince(t0) < 0.6 {
+            if LiveScreen.shared.lastChange > t0 { return await settleState(t0, max: max, fallback: fallback) }
+            if AX.digest(window) != before {
+                // The tree changed. The frame may still be on its way (the stream lags ~0.1 s): if it
+                // shows up, settle on the screen as usual; if not, the change was too small to see.
+                if await LiveScreen.shared.nextChange(after: t0, timeout: 0.15) {
+                    return await settleState(t0, max: max, fallback: fallback)
+                }
+                startPrefetch()
+                return ("", false)
+            }
+            try? await Task.sleep(nanoseconds: 60_000_000)
+        }
+        return await settleState(t0, max: max, fallback: fallback)
+    }
+
+    /// Like `settled`, and also whether the live screen saw no change at all (false without a stream).
+    private func settleState(_ t0: Date, atLeast: Double = 0.15, quiet: Double = 0.3, max: Double = 2.5, fallback: Double) async -> (note: String, noChange: Bool) {
         let st = await LiveScreen.shared.settle(since: t0, atLeast: atLeast, quiet: quiet, max: max, fallback: fallback)
         startPrefetch()
-        guard LiveScreen.shared.running else { return "" }
-        if !st.changed { return " (no visible change)" }
-        return st.settled ? "" : " (screen still changing after \(String(format: "%.1f", st.waited))s)"
+        guard LiveScreen.shared.running else { return ("", false) }
+        if !st.changed { return (" (no visible change)", true) }
+        return (st.settled ? "" : " (screen still changing after \(String(format: "%.1f", st.waited))s)", false)
     }
 
     /// Screen as compact text for the local decision model.
@@ -309,7 +338,9 @@ final class Operator {
 
     /// Before every action: honour a stop, wait while the user is using the mouse or keyboard
     /// (they take over just by touching it), then show on screen what is about to happen.
-    func beforeAction(_ what: String, at p: (Double, Double)? = nil, label: String = "") async throws {
+    /// `pointerLane: false` (background lane): the ring still shows, but there is no glide or
+    /// pause, since the pointer doesn't move.
+    func beforeAction(_ what: String, at p: (Double, Double)? = nil, label: String = "", pointerLane: Bool = true) async throws {
         try checkStopped()
         if Signals.secondsSinceHuman < 1.0 {
             Overlay.status("Paused: you're using the Mac. I'll carry on when you stop.", style: "paused")
@@ -326,6 +357,7 @@ final class Operator {
         Overlay.status(what)
         guard let p else { return }
         Overlay.point(p.0, p.1, label: String(label.prefix(40)))
+        guard pointerLane else { return }
         switch Self.speed {
         case "fast": break
         case "deliberate":
@@ -338,24 +370,82 @@ final class Operator {
     /// SIGHT_SPEED: fast (no pause before acting), balanced (default), deliberate (visible pointer glide).
     static let speed = ProcessInfo.processInfo.environment["SIGHT_SPEED"] ?? "balanced"
 
+    /// SIGHT_LANE: auto (default: act through Accessibility when the target is an AX element, so the
+    /// pointer and keyboard stay with the user; pointer fallback), pointer (always the real pointer
+    /// and keys), ax (Accessibility only: an error instead of falling back).
+    static let lane: String = {
+        let v = (ProcessInfo.processInfo.environment["SIGHT_LANE"] ?? "auto").lowercased()
+        return ["auto", "pointer", "ax"].contains(v) ? v : "auto"
+    }()
+
     /// target: element id from observe/find, or a description to locate, or explicit x,y.
     func click(id: Int?, query: String?, x: Double?, y: Double?, button: String, count: Int, reason: String?) async throws -> Result {
-        let (pt, label) = try await resolve(id: id, query: query, x: x, y: y)
-        if let why = reason.map({ "\($0)" }) ?? Risk.forClick(label: label, role: nil) {
-            guard Risk.confirm(title: "Allow this step?", detail: "\(why)\nin \(frontApp())") else {
+        let (pt0, label, el) = try await resolveAX(id: id, query: query, x: x, y: y)
+        // The risk gate comes first, whichever lane runs the click.
+        let risky = reason.map({ "\($0)" }) ?? Risk.forClick(label: label, role: nil)
+        if let why = risky {
+            guard Risk.confirm(title: "Allow this step?", detail: "\(why)\nin \(el.flatMap(AX.appName) ?? frontApp())") else {
                 return Result(text: "DENIED by the user: \(why). Do not retry; ask what to do instead or stop.", isError: true)
+            }
+        }
+        let pt = el.flatMap(AX.center) ?? pt0   // where it is now (it may have moved since observe)
+        let name = label.isEmpty ? "" : "\"\(label.prefix(60))\" "
+        var lead = ""
+        if Self.lane != "pointer" {
+            // Background lane: only a plain left click on an AX element.
+            var why: String? = el == nil ? "not an accessibility element" : button != "left" ? "\(button)-click" : count != 1 ? "\(count)-click" : nil
+            if why == nil, let el {
+                try await beforeAction("Pressing " + (label.isEmpty ? "" : "\"\(label.prefix(50))\""), at: pt, label: label, pointerLane: false)
+                let tw = Date()
+                let win = AX.window(of: el), before = win.map { AX.digest($0) }
+                let t0 = Date()
+                let pressed = AX.press(el)
+                log("ax lane: digest \(Int(t0.timeIntervalSince(tw) * 1000)) ms, press \(Int(Date().timeIntervalSince(t0) * 1000)) ms, human idle \(String(format: "%.1f", Signals.secondsSinceHuman)) s")
+                switch pressed {
+                case .done(let a), .timedOut(let a):
+                    let (note, noChange) = await settleAX(t0, window: win, before: before, fallback: 0.5)
+                    let done = "pressed \(name)via accessibility (\(a), pointer not moved)"
+                    if !noChange { return Result(text: done + note) }
+                    // Nothing visible happened. Try the real pointer once, unless that could do a risky thing twice.
+                    if Self.lane == "ax" { return Result(text: done + note) }
+                    if risky != nil { return Result(text: done + note + "; not retried with the pointer because the step is risky") }
+                    lead = done + " but nothing changed; retried with the pointer: "
+                case .unsupported(let w): why = w
+                case .failed(let a, let code): why = "\(a) failed (\(code))"
+                }
+            }
+            if let why {
+                if Self.lane == "ax" {
+                    return Result(text: "SIGHT_LANE=ax: can't click \(name)through accessibility (\(why)); nothing was clicked.", isError: true)
+                }
+                if el != nil { lead = "accessibility not usable (\(why)); " }
             }
         }
         try await beforeAction("Clicking " + (label.isEmpty ? "" : "\"\(label.prefix(50))\""), at: pt, label: label)
         let t0 = Date()
         Actions.click(x: pt.0, y: pt.1, button: button, count: count)
         let note = await settled(t0, fallback: 0.5)
-        return Result(text: "clicked \(label.isEmpty ? "" : "\"\(label.prefix(60))\" ")at (\(Int(pt.0)),\(Int(pt.1)))" + note)
+        return Result(text: lead + "clicked \(name)at (\(Int(pt.0)),\(Int(pt.1)))" + note)
     }
 
     func type(_ text: String, id: Int?, query: String?, submit: Bool, reason: String?) async throws -> Result {
-        if id != nil || query != nil {
-            let (pt, label) = try await resolve(id: id, query: query, x: nil, y: nil)
+        var target: ((Double, Double), String, AXUIElement?)?
+        if id != nil || query != nil { target = try await resolveAX(id: id, query: query, x: nil, y: nil) }
+        var lead = ""
+        if Self.lane != "pointer" {
+            // Background lane: set the field's value. Without a target that's only done in ax mode
+            // (the focused field); in auto mode, typing into whatever has focus stays on the keyboard.
+            let el: AXUIElement? = target.map { $0.2 } ?? (Self.lane == "ax" ? AX.focusedElement()?.element : nil)
+            if let el, AX.canSetText(el) {
+                if let r = try await typeViaAX(text, into: el, label: target?.1 ?? "", at: target?.0, submit: submit, reason: reason) { return r }
+                lead = "accessibility didn't take the text; typed with the keyboard instead: "
+            } else if Self.lane == "ax" {
+                return Result(text: "SIGHT_LANE=ax: can't type into \(target.map { "\"\($0.1.prefix(40))\"" } ?? "the focused element") through accessibility (not a settable native text field); nothing was typed.", isError: true)
+            }
+        }
+        if let t = target {
+            let (pt0, label, el) = t
+            let pt = el.flatMap(AX.center) ?? pt0
             try await beforeAction("Clicking into \"\(label.prefix(40))\"", at: pt, label: label)
             Actions.click(x: pt.0, y: pt.1)
             try await Task.sleep(nanoseconds: 300_000_000)
@@ -371,7 +461,7 @@ final class Operator {
         }
         try await beforeAction("Typing \"\(text.prefix(40))\(text.count > 40 ? "…" : "")\"")
         Actions.type(text)
-        var note = "typed \(text.count) characters"
+        var note = lead + "typed \(text.count) characters"
         // Read the field back so a dropped or reordered key is visible to the planner.
         try await Task.sleep(nanoseconds: 150_000_000)
         if let f = AX.focusedElement(), f.subrole != "AXSecureTextField", let v = f.value {
@@ -389,6 +479,66 @@ final class Operator {
             let t0 = Date()
             try Actions.key("return")
             note += " and pressed return" + (await settled(t0, max: 4, fallback: 0.4))
+        } else {
+            startPrefetch()
+        }
+        return Result(text: note)
+    }
+
+    /// Background typing: focus the field inside its app and append to its value, no key events.
+    /// nil = the app didn't take it (or the screen didn't change) and the caller should use the
+    /// keyboard; the field is restored first. Same password and risk gates as the keyboard path.
+    private func typeViaAX(_ text: String, into el: AXUIElement, label: String, at p: (Double, Double)?,
+                           submit: Bool, reason: String?) async throws -> Result? {
+        let node = AX.node(el)
+        if node?.subrole == "AXSecureTextField" || IsSecureEventInputEnabled() {
+            return Result(text: "This is a password/secure field (macOS blocks synthetic typing here and Sight never types secrets). Call handoff with a short reason so the user can fill it in, then continue.", isError: true)
+        }
+        let app = AX.appName(el) ?? frontApp()
+        if let why = reason ?? Risk.forType(focused: node) {
+            guard Risk.confirm(title: "Allow typing?", detail: "\(why)\nin \(app)") else {
+                return Result(text: "DENIED by the user: \(why).", isError: true)
+            }
+        }
+        let name = label.isEmpty ? "the field" : "\"\(label.prefix(50))\""
+        try await beforeAction("Typing \"\(text.prefix(40))\(text.count > 40 ? "…" : "")\"", at: AX.center(el) ?? p, label: label, pointerLane: false)
+        let old = node?.value ?? ""
+        let win = AX.window(of: el), before = win.map { AX.digest($0) }
+        let t0 = Date()
+        guard let v = AX.setText(el, append: text) else {
+            if Self.lane == "ax" { return Result(text: "SIGHT_LANE=ax: \(app) refused setting the value of \(name); nothing was typed.", isError: true) }
+            return nil
+        }
+        let (settleNote, noChange) = await settleAX(t0, window: win, before: before, max: 1.5, fallback: 0.2)
+        if noChange, Self.lane == "auto" {
+            AX.setText(el, replace: old)
+            return nil
+        }
+        var note = "typed \(text.count) characters into \(name) via accessibility (set its value, keyboard and pointer not used)" + settleNote
+        if !v.hasSuffix(text) { note += "; field now reads \"\(v.suffix(160))\" (check it)" }
+        if submit {
+            if let why = Risk.forKey("return", app: app) {
+                guard Risk.confirm(title: "Send?", detail: "\(why)\nText: \(text.prefix(300))") else {
+                    return Result(text: "typed, but sending was DENIED by the user. The text is still in the field.", isError: true)
+                }
+            }
+            let t1 = Date()
+            if AX.confirm(el) {
+                note += " and confirmed it (AXConfirm, like Return)" + (await settled(t1, max: 4, fallback: 0.4))
+            } else if Self.lane == "ax" {
+                return Result(text: note + "; but the field has no confirm action, so Return was NOT pressed (SIGHT_LANE=ax).", isError: true)
+            } else {
+                // Return has to go to the field's app as a key press.
+                if app != frontApp(), let c = AX.center(el) ?? p {
+                    try await beforeAction("Clicking into \(name)", at: c, label: label)
+                    Actions.click(x: c.0, y: c.1)
+                    try await Task.sleep(nanoseconds: 300_000_000)
+                }
+                try await beforeAction("Pressing return")
+                let t2 = Date()
+                try Actions.key("return")
+                note += " and pressed return" + (await settled(t2, max: 4, fallback: 0.4))
+            }
         } else {
             startPrefetch()
         }
@@ -487,15 +637,23 @@ final class Operator {
     // MARK: helpers
 
     private func resolve(id: Int?, query: String?, x: Double?, y: Double?) async throws -> ((Double, Double), String) {
+        let (p, label, _) = try await resolveAX(id: id, query: query, x: x, y: y)
+        return (p, label)
+    }
+
+    /// Like `resolve`, plus the live AX element when the target came straight from the AX tree
+    /// (an observe id, or a query matched by accessibility label). Raw x,y and targets found by
+    /// OCR or the vision model have none, so they always use the pointer.
+    private func resolveAX(id: Int?, query: String?, x: Double?, y: Double?) async throws -> ((Double, Double), String, AXUIElement?) {
         if let id {
             guard let e = lastElements[id] else { throw SightError("unknown element id \(id); call observe again") }
-            return ((e.box.midX, e.box.midY), e.text)
+            return ((e.box.midX, e.box.midY), e.text, e.source == "ax" ? e.axElement : nil)
         }
-        if let x, let y { return ((x, y), "") }
+        if let x, let y { return ((x, y), "", nil) }
         if let q = query, !q.isEmpty {
             let c = try await pipeline.locate(q, in: try await pipeline.snapshot())
             guard let t = c.target, t.confidence >= 0.5 else { throw SightError("could not find '\(q)' confidently; observe and pick an id") }
-            return ((t.x, t.y), t.label)
+            return ((t.x, t.y), t.label, t.source == "ax" ? t.axElement : nil)
         }
         throw SightError("give an element id, a query, or x and y")
     }

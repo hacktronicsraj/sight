@@ -107,6 +107,7 @@ perception and quick judgments are continuous and local, and Claude only plans.
 | Pause before sending/deleting | Steps with `risky_reason` get a 2 s on-screen countdown; one Esc cancels it. `SIGHT_COUNTDOWN=n`; `SIGHT_CONFIRM=off` skips it; `=risky` asks instead. |
 | Webcam | `camera` tool: one photo, only when you ask ("look at what I'm holding"). |
 | Speed settings | `SIGHT_SPEED=fast` (no pause before acting), `balanced` (default; the ring lands first), `deliberate` (the pointer glides visibly). `SIGHT_MODEL` picks the Claude model. |
+| Background mode (from Freefall) | Clicks on an accessibility element (an observe id, or a query matched by AX label) run as `AXPress` (or AXPick / AXConfirm), and `type` into a native text field sets its value. The pointer and keyboard stay with you, and the target app doesn't need to be in front. If nothing changes on screen or in the window's AX tree, the click is retried once with the pointer (not for risky steps). Right-click, double-click, drag, hover, raw x,y and OCR/vision targets always use the pointer. Results say which lane ran ("pressed … via accessibility" vs "clicked"). `SIGHT_LANE=auto` (default), `pointer` (old behaviour), `ax` (no fallback: an error instead). Calculator: 0.2–0.4 s per press vs 0.7–0.8 s with the pointer. |
 
 Measured with a warm session (2026-12-15, same tasks as before):
 

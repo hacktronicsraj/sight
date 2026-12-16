@@ -1,4 +1,5 @@
 import CoreGraphics
+import ApplicationServices
 import Foundation
 
 // MARK: - Output schema (v1)
@@ -33,6 +34,9 @@ struct Located: Codable {
     var source: String            // "ax" | "ocr" | "vlm"
     var confidence: Double?
     var value: String? = nil      // AX value when it differs from the name (text field contents, URL)
+    var axElement: AXUIElement? = nil   // live AX handle for source "ax" (not encoded)
+
+    enum CodingKeys: String, CodingKey { case text, role, box, source, confidence, value }
 }
 
 struct Target: Codable {
@@ -41,6 +45,9 @@ struct Target: Codable {
     var x: Double, y: Double      // point to click
     var source: String            // which signal produced the final box
     var confidence: Double
+    var axElement: AXUIElement? = nil   // live AX handle when the box came from the AX tree (not encoded)
+
+    enum CodingKeys: String, CodingKey { case label, box, x, y, source, confidence }
 }
 
 // MARK: - Pipeline
@@ -111,7 +118,7 @@ final class Pipeline {
         }.map { n -> Located in
             let secure = n.subrole == "AXSecureTextField"
             let v = (secure || n.value == n.name) ? nil : n.value
-            return Located(text: n.name, role: n.role, box: Box(x: n.x, y: n.y, w: n.w, h: n.h), source: "ax", value: v)
+            return Located(text: n.name, role: n.role, box: Box(x: n.x, y: n.y, w: n.w, h: n.h), source: "ax", value: v, axElement: n.element)
         }
         return VisualContext(
             source: .init(kind: f.isScreen ? (s.ax.isEmpty ? "screen" : "window") : "file", app: f.app,
@@ -400,7 +407,8 @@ final class Pipeline {
     }
 
     private func target(_ i: Located, source: String, confidence: Double) -> Target {
-        Target(label: i.text, box: i.box, x: i.box.midX, y: i.box.midY, source: source, confidence: confidence)
+        Target(label: i.text, box: i.box, x: i.box.midX, y: i.box.midY, source: source, confidence: confidence,
+               axElement: i.source == "ax" ? i.axElement : nil)
     }
 
     private func fmt(_ d: Double) -> String { String(format: "%.2f", d) }
