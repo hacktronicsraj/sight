@@ -29,6 +29,9 @@ final class Operator {
 
     init(pipeline: Pipeline) { self.pipeline = pipeline }
 
+    /// Label of an element from the latest observe (Early uses it to skip risky clicks).
+    func label(forID id: Int) -> String? { lastElements[id]?.text }
+
     struct Result {
         var text: String
         var imagePNGBase64: String? = nil

@@ -164,14 +164,21 @@ enum Agent {
             self.json = json
             runDir = Recorder.newRunDir()
             var server: [String: Any] = ["command": Agent.selfPath(), "args": ["mcp"]]
-            if let runDir { server["env"] = ["SIGHT_TRACE_DIR": runDir.path] }
+            var serverEnv: [String: String] = [:]
+            if let runDir { serverEnv["SIGHT_TRACE_DIR"] = runDir.path }
+            if let t = Timing.path { serverEnv["SIGHT_TIMING"] = t }
+            if let sock = stream.earlySocket { serverEnv["SIGHT_EARLY_SOCK"] = sock }   // see Early
+            if !serverEnv.isEmpty { server["env"] = serverEnv }
             let mcp: [String: Any] = ["mcpServers": ["sight": server]]
             let mcpJSON = String(decoding: try JSONSerialization.data(withJSONObject: mcp), as: UTF8.self)
             // Empty working dir so no project CLAUDE.md or settings are picked up.
             let work = FileManager.default.homeDirectoryForCurrentUser
                 .appendingPathComponent("Library/Application Support/sight/agent", isDirectory: true)
             try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+            // --include-partial-messages: token-level stream_events, so tool calls can be seen (and
+            // their steps started, see Early) while Claude is still writing them.
             var args = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+                        "--include-partial-messages",
                         "--tools", "", "--strict-mcp-config", "--mcp-config", mcpJSON,
                         "--allowedTools", "mcp__sight", "--setting-sources", "",
                         "--append-system-prompt", Agent.systemPrompt + Agent.vocabularyNote()]
@@ -235,6 +242,7 @@ enum Agent {
             let thisTurn = turn
             lock.unlock()
             record(["kind": "cancel"])
+            stream.cancel()   // stop steps started early (Early)
             write(["type": "control_request", "request_id": "cancel-\(Int(Date().timeIntervalSince1970 * 1000))",
                    "request": ["subtype": "interrupt"]])
             // If Claude doesn't close the turn quickly, report it stopped anyway.
@@ -284,10 +292,17 @@ enum Agent {
             finishTurn(event: "error", text: "The agent stopped unexpectedly.", status: status == 0 ? 1 : status)
         }
 
+        /// Watches the token stream for tool calls as they are written (timing, early execution).
+        private let stream = StreamWatch()
+
         private func handle(_ line: String) {
             guard let obj = (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any] else { return }
             switch obj["type"] as? String {
+            case "stream_event":
+                guard let ev = obj["event"] as? [String: Any] else { return }
+                stream.handle(ev)
             case "assistant":
+                Timing.log("assistant_msg")
                 let content = ((obj["message"] as? [String: Any])?["content"] as? [[String: Any]]) ?? []
                 for c in content {
                     if c["type"] as? String == "tool_use" {

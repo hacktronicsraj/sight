@@ -106,6 +106,7 @@ perception and quick judgments are continuous and local, and Claude only plans.
 | Mouse overrides, Esc Esc stops | The overlay's event tap sees every input. Sight's own events carry a marker; anything else is you. If you touch the mouse or keyboard, actions pause until you've been idle 1.5 s (over to you after 45 s). Esc twice stops the run. Phone touches count as you too. |
 | Pause before sending/deleting | Steps with `risky_reason` get a 2 s on-screen countdown; one Esc cancels it. `SIGHT_COUNTDOWN=n`; `SIGHT_CONFIRM=off` skips it; `=risky` asks instead. |
 | Webcam | `camera` tool: one photo, only when you ask ("look at what I'm holding"). |
+| Acts while the plan is still coming | `Early.swift`: the session reads Claude's token stream (`--include-partial-messages`) and sends each `steps` element to its MCP server the moment its JSON closes; the first step starts 0.2–0.5 s before Claude finishes writing the call. Same code path as `steps` (stop checks, countdown, `expect`); risky steps, messaging apps and auth prompts never start early; the real call is matched by tool_use id and exact step equality, and nothing runs twice. `SIGHT_EARLY=0` turns it off; `SIGHT_TIMING=file.jsonl` logs the stream and tool timings. |
 | Speed settings | `SIGHT_SPEED=fast` (no pause before acting), `balanced` (default; the ring lands first), `deliberate` (the pointer glides visibly). `SIGHT_MODEL` picks the Claude model. |
 
 Measured with a warm session (2026-12-15, same tasks as before):

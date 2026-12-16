@@ -58,6 +58,7 @@ enum MCP {
     static func run(pipeline: Pipeline) async {
         let op = Operator(pipeline: pipeline)
         let recorder = ToolRecorder()
+        let early = EarlyRunner.start(op: op)   // steps started while Claude is still writing them
         // Keep the overlay (and its Esc / pause-on-input watch) alive while this session lives.
         Task.detached { while true { Overlay.alive(); try? await Task.sleep(nanoseconds: 60_000_000_000) } }
         while let line = readLine(strippingNewline: true) {
@@ -79,10 +80,20 @@ enum MCP {
                 let name = params["name"] as? String ?? ""
                 let a = params["arguments"] as? [String: Any] ?? [:]
                 let r: Operator.Result
+                Timing.log("mcp_call", ["name": name])
+                // Stop any early execution (waits for a step in progress) before touching the screen.
+                let useId = (params["_meta"] as? [String: Any])?["claudecode/toolUseId"] as? String
+                let claimed = await early?.claim(useId: useId, name: name)
                 op.callStartMs = Signals.nowMs()
                 let frame = recorder.frameName(op)
                 let started = Date()
-                do { r = try await call(name, a, op) } catch { r = .init(text: "error: \(error)", isError: true) }
+                do {
+                    // A batch that began early continues where it got to; nothing runs twice.
+                    if let early, let claimed, let er = try await early.resume(claimed, args: a) { r = er }
+                    else { r = try await call(name, a, op) }
+                } catch { r = .init(text: "error: \(error)", isError: true) }
+                early?.callEnded()
+                Timing.log("mcp_done", ["name": name, "error": r.isError])
                 recorder.record(tool: name, args: a, result: r, ms: Int(Date().timeIntervalSince(started) * 1000),
                                 frame: frame, frameAfter: recorder.frameName(op))
                 var content: [[String: Any]] = [["type": "text", "text": r.text]]
@@ -99,6 +110,7 @@ enum MCP {
                 FileHandle.standardOutput.write(out + Data("\n".utf8))
             }
         }
+        early?.close()
     }
 
     static func call(_ name: String, _ a: [String: Any], _ op: Operator) async throws -> Operator.Result {
@@ -135,52 +147,70 @@ enum MCP {
         case "clear_annotations": Overlay.clearAnnotations(); return .init(text: "cleared")
         case "steps":
             guard let list = a["steps"] as? [[String: Any]], !list.isEmpty else { throw SightError("steps: give a non-empty list") }
-            let allowed: Set<String> = ["click", "type", "key", "scroll", "open", "wait_for", "observe", "drag", "hover"]
-            var out: [String] = []
-            for (k, step) in list.prefix(25).enumerated() {
-                let tool = step["tool"] as? String ?? ""
-                if Signals.lastStopMs > op.callStartMs {
-                    out.append("STOPPED by the user (Esc) before step \(k + 1). Stop the task now.")
-                    return .init(text: out.joined(separator: "\n"), isError: true)
-                }
-                guard allowed.contains(tool) else {
-                    out.append("\(k + 1). \(tool): not allowed in steps; stopped")
-                    return .init(text: out.joined(separator: "\n"), isError: true)
-                }
-                let r: Operator.Result
-                do { r = try await call(tool, step, op) } catch { r = .init(text: "error: \(error)", isError: true) }
-                out.append("\(k + 1). \(tool): \(tool == "observe" ? "done" : r.text)")
-                if r.isError {
-                    out.append("stopped at step \(k + 1); later steps were not run.")
-                    out.append("\n" + ((try? await op.observe(filter: nil))?.text ?? ""))
-                    return .init(text: out.joined(separator: "\n"), isError: true)
-                }
-                // The local decision model checks the step's expected outcome on the live screen;
-                // the batch only comes back to the planner early when something is off.
-                if let expect = (step["expect"] as? String).flatMap({ $0.isEmpty ? nil : $0 }) {
-                    var (ok, how) = try await op.check(expect)
-                    if ok == false, LiveScreen.shared.running {   // slow app: give it one more change
-                        if await LiveScreen.shared.nextChange(after: Date(), timeout: 1.5) {
-                            _ = await LiveScreen.shared.settle(since: Date(), atLeast: 0, max: 2, fallback: 0)
-                            (ok, how) = try await op.check(expect)
-                        }
-                    }
-                    if ok == false {
-                        out.append("   expected \"\(expect)\" but it isn't so (\(how)); stopped, later steps were not run.")
-                        out.append("\n" + (try await op.observe(filter: nil)).text)
-                        return .init(text: out.joined(separator: "\n"), isError: true)
-                    }
-                    out.append("   ✓ \(expect) (\(how))")
-                }
-            }
-            if list.count > 25 { out.append("only the first 25 steps were run") }
-            if a["observe_after"] as? Bool ?? true {
-                try await Task.sleep(nanoseconds: 300_000_000)
-                out.append("\n" + (try await op.observe(filter: s("filter"))).text)
-            }
-            return .init(text: out.joined(separator: "\n"))
+            return try await runSteps(list, from: 0, out: [], a, op)
         default: throw SightError("unknown tool \(name)")
         }
+    }
+
+    static let stepTools: Set<String> = ["click", "type", "key", "scroll", "open", "wait_for", "observe", "drag", "hover"]
+    static let maxSteps = 25
+
+    /// Runs one element of a `steps` batch (also used by Early for steps started while Claude is
+    /// still writing the call). Appends its lines to `out`; returns the batch's final result when
+    /// the batch must stop here (stop request, error, failed expect), nil to go on.
+    static func runStep(_ k: Int, _ step: [String: Any], _ op: Operator, _ out: inout [String]) async throws -> Operator.Result? {
+        let tool = step["tool"] as? String ?? ""
+        if Signals.lastStopMs > op.callStartMs {
+            out.append("STOPPED by the user (Esc) before step \(k + 1). Stop the task now.")
+            return .init(text: out.joined(separator: "\n"), isError: true)
+        }
+        guard stepTools.contains(tool) else {
+            out.append("\(k + 1). \(tool): not allowed in steps; stopped")
+            return .init(text: out.joined(separator: "\n"), isError: true)
+        }
+        let r: Operator.Result
+        Timing.log("step_run", ["k": k, "tool": tool])
+        do { r = try await call(tool, step, op) } catch { r = .init(text: "error: \(error)", isError: true) }
+        Timing.log("step_done", ["k": k, "tool": tool, "error": r.isError])
+        out.append("\(k + 1). \(tool): \(tool == "observe" ? "done" : r.text)")
+        if r.isError {
+            out.append("stopped at step \(k + 1); later steps were not run.")
+            out.append("\n" + ((try? await op.observe(filter: nil))?.text ?? ""))
+            return .init(text: out.joined(separator: "\n"), isError: true)
+        }
+        // The local decision model checks the step's expected outcome on the live screen;
+        // the batch only comes back to the planner early when something is off.
+        if let expect = (step["expect"] as? String).flatMap({ $0.isEmpty ? nil : $0 }) {
+            var (ok, how) = try await op.check(expect)
+            if ok == false, LiveScreen.shared.running {   // slow app: give it one more change
+                if await LiveScreen.shared.nextChange(after: Date(), timeout: 1.5) {
+                    _ = await LiveScreen.shared.settle(since: Date(), atLeast: 0, max: 2, fallback: 0)
+                    (ok, how) = try await op.check(expect)
+                }
+            }
+            if ok == false {
+                out.append("   expected \"\(expect)\" but it isn't so (\(how)); stopped, later steps were not run.")
+                out.append("\n" + (try await op.observe(filter: nil)).text)
+                return .init(text: out.joined(separator: "\n"), isError: true)
+            }
+            out.append("   ✓ \(expect) (\(how))")
+        }
+        return nil
+    }
+
+    /// The rest of a `steps` batch from step `start` on (earlier lines already in `out`), then the final observe.
+    static func runSteps(_ list: [[String: Any]], from start: Int, out: [String], _ a: [String: Any], _ op: Operator) async throws -> Operator.Result {
+        var out = out
+        for k in start..<min(list.count, maxSteps) {
+            if let stop = try await runStep(k, list[k], op, &out) { return stop }
+        }
+        if list.count > maxSteps { out.append("only the first \(maxSteps) steps were run") }
+        if a["observe_after"] as? Bool ?? true {
+            try await Task.sleep(nanoseconds: 300_000_000)
+            let filter = (a["filter"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            out.append("\n" + (try await op.observe(filter: filter)).text)
+        }
+        return .init(text: out.joined(separator: "\n"))
     }
 
     private static func str(_ d: String) -> [String: Any] { ["type": "string", "description": d] }
