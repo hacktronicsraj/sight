@@ -135,7 +135,7 @@ final class Pipeline {
     /// Find a UI element / object and return an exact box + click point.
     /// AX label match → OCR label match → LFM3 overview point → zoom → snap.
     /// With `useAX: false` it behaves as it would on an app with no accessibility tree.
-    func locate(_ query: String, in s: Snapshot, useAX: Bool = true, useApple: Bool = true) async throws -> VisualContext {
+    func locate(_ query: String, in s: Snapshot, useAX: Bool = true, useApple: Bool = true, useVLM: Bool = true) async throws -> VisualContext {
         var ctx = context(s)
         ctx.route = "locate"
         var clock = Date()
@@ -161,7 +161,15 @@ final class Pipeline {
             return ctx
         }
 
-        // 3. LFM3 on the overview → approximate point.
+        // 3. LFM3 on the overview → approximate point. Slow (seconds); callers that can show
+        //    the planner a marked screenshot instead skip it.
+        if !useVLM {
+            if let top = (axCands + ocrCands).max(by: { $0.score < $1.score }), top.score >= 0.5 {
+                ctx.target = target(top.item, source: top.item.source, confidence: top.score)
+                ctx.evidence.append("label match (local vision model skipped)")
+            }
+            return ctx
+        }
         guard await vlm.healthy() else {
             if let top = (axCands + ocrCands).max(by: { $0.score < $1.score }), top.score >= 0.5 {
                 ctx.target = target(top.item, source: top.item.source, confidence: 0.6 * top.score)

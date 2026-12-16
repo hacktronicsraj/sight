@@ -145,13 +145,31 @@ final class Operator {
         return Result(text: text, imagePNGBase64: data.base64EncodedString())
     }
 
+    /// The local vision model takes 7-40 s per question; the planner reads text and images itself
+    /// in ~1-2 s. So by default `ask` returns the screen's text plus an image and the planner answers.
+    /// SIGHT_LOCAL_VLM=1 brings back the local model.
+    static let localVLM = ProcessInfo.processInfo.environment["SIGHT_LOCAL_VLM"] == "1"
+
     func ask(_ q: String) async throws -> Result {
-        let c = try await pipeline.ask(q, in: try await pipeline.snapshot())
-        return Result(text: "\(c.answer ?? "(no answer)")  [confidence \(String(format: "%.2f", c.confidence ?? 0))]")
+        if Operator.localVLM {
+            let c = try await pipeline.ask(q, in: try await pipeline.snapshot())
+            return Result(text: "\(c.answer ?? "(no answer)")  [confidence \(String(format: "%.2f", c.confidence ?? 0))]")
+        }
+        let text = screenText(try await pipeline.snapshot())
+        var shot = try await screenshot(maxSide: 1280)
+        shot.text = "Answer \"\(q.prefix(200))\" yourself from the window's text below and the image.\n" + text
+        return shot
     }
 
     func find(_ q: String) async throws -> Result {
-        let c = try await pipeline.locate(q, in: try await pipeline.snapshot())
+        let c = try await pipeline.locate(q, in: try await pipeline.snapshot(), useVLM: Operator.localVLM)
+        if c.target == nil || (c.target?.confidence ?? 0) < 0.6, !Operator.localVLM {
+            // Not found by label: a marked screenshot lets the planner pick it (fast; no local model).
+            _ = try await observe(filter: nil)
+            var shot = try await screenshot(marks: true)
+            shot.text = "No element matches '\(q)' by name. Pick the right numbered box in this image and click its id, or click by x,y.\n" + shot.text
+            return shot
+        }
         if c.target == nil || (c.target?.confidence ?? 0) < 0.6 {
             // Unsure: name the unlabeled icons locally and try matching those.
             let o = try await observe(filter: q, icons: true)

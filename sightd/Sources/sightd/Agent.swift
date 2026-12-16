@@ -37,7 +37,7 @@ enum Agent {
     - icon(guess) names come from a small local model and can be wrong; if a wrong click would matter, confirm with
       screenshot marks=true first.
     - Use `drag` for drag-and-drop, sliders, selecting text or moving items; `hover` for menus that open on hover.
-    - Use `ask` for questions about what is visible. Use `screenshot` only when text tools are not enough.
+    - To read the screen, use observe's text first; use `ask` (text + image) when you need to see it. Batch actions with `steps` to save round trips.
     - To pick a search result, read the titles (observe / ask) and choose the best match for the request.
 
     Show, don't do, when asked: if the user asks how to do something, where something is, or to show / point out /
