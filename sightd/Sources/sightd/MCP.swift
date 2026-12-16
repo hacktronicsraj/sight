@@ -85,6 +85,7 @@ enum MCP {
                 let useId = (params["_meta"] as? [String: Any])?["claudecode/toolUseId"] as? String
                 let claimed = await early?.claim(useId: useId, name: name)
                 op.callStartMs = Signals.nowMs()
+                TaskState.refresh()   // this request's mode / private app, from the agent session
                 let frame = recorder.frameName(op)
                 let started = Date()
                 do {
@@ -117,6 +118,8 @@ enum MCP {
         func s(_ k: String) -> String? { (a[k] as? String).flatMap { $0.isEmpty ? nil : $0 } }
         func i(_ k: String) -> Int? { (a[k] as? Int) ?? (a[k] as? Double).map(Int.init) ?? (a[k] as? String).flatMap(Int.init) }
         func n(_ k: String) -> Double? { (a[k] as? Double) ?? (a[k] as? Int).map(Double.init) }
+        // Dry-run / guide: acting tools draw instead of acting. Private mode: keyboard/open limits.
+        if let r = try await Gate.check(name, a, op) { return r }
         switch name {
         case "observe": return try await op.observe(filter: s("filter"), icons: a["icons"] as? Bool ?? false)
         case "find": return try await op.find(s("query") ?? "")
@@ -180,7 +183,7 @@ enum MCP {
         }
         // The local decision model checks the step's expected outcome on the live screen;
         // the batch only comes back to the planner early when something is off.
-        if let expect = (step["expect"] as? String).flatMap({ $0.isEmpty ? nil : $0 }) {
+        if !TaskState.current.noActing, let expect = (step["expect"] as? String).flatMap({ $0.isEmpty ? nil : $0 }) {
             var (ok, how) = try await op.check(expect)
             if ok == false, LiveScreen.shared.running {   // slow app: give it one more change
                 if await LiveScreen.shared.nextChange(after: Date(), timeout: 1.5) {

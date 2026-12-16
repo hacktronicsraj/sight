@@ -44,6 +44,8 @@ enum Agent {
     teach ("show me how to…", "where is…", "how do I…"), don't do it for them. Use `annotate` to circle the next thing
     to click with a one-line instruction, wait_for or observe until they've done it, then annotate the next step.
     Clear the annotations when finished. If they then say "just do it", do it.
+    Modes: a request marked [Dry run] or [Guide mode] means acting tools won't act (they mark the target on screen
+    instead): in a dry run, plan as usual and say what you would do; in guide mode, teach the steps with annotate.
 
     The user is in control: the user can stop you (Esc twice) or take over by using the mouse or keyboard. If a tool
     says STOPPED or that the user took over, stop at once and say in one sentence where you stopped.
@@ -72,7 +74,8 @@ enum Agent {
             src.resume()
             signalSources.append(src)
         }
-        session.send(task)
+        let opts = TaskOptions(nil)
+        if await !session.instant(task, opts) { session.send(task, opts) }
         let code = await session.waitForIdle()
         session.terminate()
         return code
@@ -100,6 +103,8 @@ enum Agent {
                 if session.idleSeconds > idle { session.terminate(); emit(json, "ended", "Session ended after \(Int(idle / 60)) idle minutes."); exit(0) }
             }
         }
+        TaskState.pruneStale()
+        Signals.onStop { Speech.stop() }
         emit(json, "ready", "")
         // Blocking reads on their own thread (async FileHandle bytes on a pipe can stall).
         let lines = AsyncStream<String> { cont in
@@ -113,7 +118,12 @@ enum Agent {
             guard !trimmed.isEmpty else { continue }
             let obj = (try? JSONSerialization.jsonObject(with: Data(trimmed.utf8))) as? [String: Any]
             switch obj?["t"] as? String ?? (obj == nil ? "task" : "") {
-            case "task": session.send((obj?["text"] as? String) ?? trimmed)
+            case "task":
+                // Optional fields: "voice": true (speak the answer), "mode": "dry-run"|"guide", "private_app".
+                let text = (obj?["text"] as? String) ?? trimmed
+                let opts = TaskOptions(obj)
+                if await session.instant(text, opts) { continue }   // common one-liners, no model
+                session.send(text, opts)
             case "cancel": session.cancel()
             case "reset":
                 session.terminate()
@@ -124,6 +134,7 @@ enum Agent {
         }
         watchdog.cancel()
         session.terminate()
+        session.removeState()
         return 0
     }
 
@@ -150,6 +161,9 @@ enum Agent {
         private var turnTools = 0
         private var turnErrors = 0
         private var userStopped = false
+        /// Speak this request's final answer (SIGHT_SPEAK, or the task came by voice).
+        private var turnSpeak = false
+        private var turnInstant = false
 
         private func record(_ o: [String: Any]) {
             guard let runDir else { return }
@@ -217,23 +231,75 @@ enum Agent {
             try? stdin.fileHandleForWriting.write(contentsOf: d)
         }
 
-        func send(_ text: String) {
+        func send(_ text: String, _ opts: TaskOptions = TaskOptions(nil)) {
+            Speech.stop()
             lock.lock()
             let steering = busy
             busy = true
             if !steering {
                 turnStart = Date(); cancelling = false; lastSay = ""; turn += 1
                 turnTask = text; turnSteers = []; turnTools = 0; turnErrors = 0; userStopped = false
+                turnSpeak = Speech.enabled(voice: opts.voice); turnInstant = false
+                // The tools process reads this request's mode / private app on each call.
+                TaskState.write(claudePid: p.processIdentifier, turn: turn, opts)
             } else {
                 turnSteers.append(text)
             }
             lastActivity = Date()
             lock.unlock()
-            record(["kind": steering ? "steer" : "task", "text": text])
+            var rec: [String: Any] = ["kind": steering ? "steer" : "task", "text": text]
+            if !steering {
+                rec["mode"] = opts.mode; rec["voice"] = opts.voice
+                if let p = opts.privateApp { rec["private_app"] = p }
+            }
+            record(rec)
             emit(json, steering ? "steer" : "start", text)
-            if !steering { Overlay.status("Working on: \(text.prefix(60))") }
-            write(["type": "user", "message": ["role": "user", "content": text]])
+            if !steering {
+                Overlay.status((opts.mode == "dry-run" ? "Dry run: " : opts.mode == "guide" ? "Guide: " : "Working on: ") + text.prefix(60))
+            }
+            let preamble = steering ? "" : opts.preamble
+            write(["type": "user", "message": ["role": "user", "content": preamble.isEmpty ? text : preamble + "\n" + text]])
         }
+
+        /// Instant commands ("next tab", "scroll down"): run locally without the model when the
+        /// whole request matches the grammar and fits the front app (see Instant). Same events
+        /// (start → step → done) and recording as a model turn. false = not instant; send it.
+        func instant(_ text: String, _ opts: TaskOptions) async -> Bool {
+            guard Instant.enabled, !opts.noActing else { return false }
+            lock.lock(); let isBusy = busy; lock.unlock()
+            guard !isBusy, let cmd = Instant.parse(text),
+                  let prepared = Instant.prepare(cmd, privateApp: opts.privateApp) else { return false }
+            Speech.stop()
+            let since = Signals.nowMs(), t0 = Date()
+            lock.lock()
+            busy = true; turnStart = t0; cancelling = false; lastSay = ""; turn += 1
+            turnTask = text; turnSteers = []; turnTools = 1; turnErrors = 0; userStopped = false
+            turnSpeak = Speech.enabled(voice: opts.voice); turnInstant = true
+            lastActivity = Date()
+            lock.unlock()
+            emit(json, "start", text)
+            emit(json, "step", cmd.step + " (instant)")
+            let outcome = await Instant.execute(prepared, since: since)
+            var rec: [String: Any] = ["kind": "instant", "text": text, "command": cmd.name,
+                                      "ms": Int(Date().timeIntervalSince(t0) * 1000),
+                                      "app": prepared.front?.localizedName ?? ""]
+            switch outcome {
+            case .done(let msg):
+                rec["ok"] = true; record(rec)
+                finishTurn(event: "done", text: msg + " (instant)", status: 0)
+            case .stopped:
+                rec["ok"] = false; rec["stopped"] = true; record(rec)
+                lock.lock(); userStopped = true; lock.unlock()
+                finishTurn(event: "cancelled", text: "Stopped.", status: 130)
+            case .error(let why):
+                rec["ok"] = false; rec["error"] = why; record(rec)
+                lock.lock(); turnErrors = 1; lock.unlock()
+                finishTurn(event: "error", text: why, status: 1)
+            }
+            return true
+        }
+
+        func removeState() { TaskState.remove(claudePid: p.processIdentifier) }
 
         func cancel() {
             lock.lock()
@@ -272,14 +338,23 @@ enum Agent {
             busy = false; cancelling = false
             lastActivity = Date(); lastStatus = status
             let secs = Int(Date().timeIntervalSince(turnStart))
+            let ms = Int(Date().timeIntervalSince(turnStart) * 1000)
             let waiters = idleWaiters; idleWaiters = []
+            let speak = turnSpeak, instant = turnInstant
+            let finalText = text == "Done." && !lastSay.isEmpty ? lastSay : text
             let summary: [String: Any] = ["turn": turn, "task": turnTask, "steers": turnSteers, "outcome": event,
-                                          "final": text == "Done." && !lastSay.isEmpty ? lastSay : text, "seconds": secs, "tool_calls": turnTools, "tool_errors": turnErrors,
+                                          "final": finalText, "seconds": secs, "ms": ms, "instant": instant,
+                                          "tool_calls": turnTools, "tool_errors": turnErrors,
                                           "user_stopped": userStopped, "run": runDir?.lastPathComponent ?? ""]
             lock.unlock()
-            record(["kind": "outcome", "event": event, "text": text, "seconds": secs])
+            record(["kind": "outcome", "event": event, "text": text, "seconds": secs, "ms": ms])
             if runDir != nil { Recorder.append(summary, to: Recorder.root.appendingPathComponent("index.jsonl")) }
-            emit(json, event, text + (json ? "" : " (\(secs)s)"))
+            emit(json, event, text + (json ? "" : instant ? " (\(ms) ms)" : " (\(secs)s)"))
+            // Spoken reply: the short final answer, or "Stopped." (instant commands stay silent).
+            if speak {
+                if event == "cancelled" { Speech.say("Stopped.") }
+                else if !instant, let line = Speech.brief(finalText) { Speech.say(line) }
+            }
             switch event {
             case "done": Overlay.status(String(text.prefix(80)), style: "done", seconds: 3)
             case "cancelled": Overlay.status("Stopped", style: "paused", seconds: 2)

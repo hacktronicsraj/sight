@@ -167,7 +167,7 @@ final class Remote: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Senda
         case "key":
             if let k = o["combo"] as? String { do { try Actions.key(k) } catch { send(client, json: ["t": "error", "text": "\(error)"]) } }
         case "task":
-            if let t = o["text"] as? String { runAgent(t) }
+            if let t = o["text"] as? String { runAgent(t, extra: o) }
         case "cancel":
             writeAgent(["t": "cancel"])
         case "reset":
@@ -184,9 +184,11 @@ final class Remote: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Senda
 
     /// One persistent agent session shared by all phone clients: follow-ups remember earlier
     /// requests, a task sent while one runs steers it, cancel interrupts without losing the session.
-    private func runAgent(_ task: String) {
+    private func runAgent(_ task: String, extra: [String: Any] = [:]) {
         if agent?.isRunning != true { startAgent() }
-        writeAgent(["t": "task", "text": task])
+        var msg: [String: Any] = ["t": "task", "text": task]
+        for k in ["voice", "mode", "private_app"] { if let v = extra[k] { msg[k] = v } }   // optional task fields
+        writeAgent(msg)
     }
 
     private func writeAgent(_ obj: [String: Any]) {

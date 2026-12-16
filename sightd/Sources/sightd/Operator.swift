@@ -84,7 +84,7 @@ final class Operator {
         if filter == nil || appChanged { lastElements = [:] }
         for (id, e) in zip(ids, shown) { lastElements[id] = e }
 
-        let focused = AX.focusedElement()
+        let focused = Privacy.allowsFrontApp ? AX.focusedElement() : nil
         var out = "app: \(s.frame.app) — window: \"\(s.frame.windowTitle ?? "")\" at (\(Int(f.x)),\(Int(f.y))) size \(Int(f.w))x\(Int(f.h))\n"
         if let fe = focused {
             let secure = fe.subrole == "AXSecureTextField"
@@ -639,6 +639,12 @@ final class Operator {
 
     // MARK: helpers
 
+    /// Gate for dry-run/guide (draw instead of act) and private mode: where an action would land.
+    func previewTarget(id: Int?, query: String?, x: Double?, y: Double?) async throws -> ((Double, Double), String) {
+        try await resolve(id: id, query: query, x: x, y: y)
+    }
+    func elementCenter(_ id: Int) -> (Double, Double)? { lastElements[id].map { ($0.box.midX, $0.box.midY) } }
+
     private func resolve(id: Int?, query: String?, x: Double?, y: Double?) async throws -> ((Double, Double), String) {
         let (p, label, _) = try await resolveAX(id: id, query: query, x: x, y: y)
         return (p, label)
@@ -647,7 +653,14 @@ final class Operator {
     /// Like `resolve`, plus the live AX element when the target came straight from the AX tree
     /// (an observe id, or a query matched by accessibility label). Raw x,y and targets found by
     /// OCR or the vision model have none, so they always use the pointer.
+    /// Private mode: only points inside that app's windows are allowed.
     private func resolveAX(id: Int?, query: String?, x: Double?, y: Double?) async throws -> ((Double, Double), String, AXUIElement?) {
+        let r = try await resolveAXTarget(id: id, query: query, x: x, y: y)
+        try Privacy.check(r.0.0, r.0.1)
+        return r
+    }
+
+    private func resolveAXTarget(id: Int?, query: String?, x: Double?, y: Double?) async throws -> ((Double, Double), String, AXUIElement?) {
         if let id {
             guard let e = lastElements[id] else { throw SightError("unknown element id \(id); call observe again") }
             return ((e.box.midX, e.box.midY), e.text, e.source == "ax" ? e.axElement : nil)

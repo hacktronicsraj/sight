@@ -88,6 +88,26 @@ do {
         guard args.count > 1 else { fail("usage: sightd agent \"<task>\" [--json] [--model m] | sightd agent --session [--json]") }
         let code = try await Agent.run(task: args[1...].joined(separator: " "), json: jsonOut, model: modelOpt)
         exit(code)
+    case "instant-test":   // the instant-command grammar against known phrases; or: sightd instant-test "phrase"
+        if args.count > 1 {
+            let phrase = args[1...].joined(separator: " ")
+            let t0 = Date()
+            let c = Instant.parse(phrase)
+            print("\(Instant.normalize(phrase)) → \(c?.name ?? "model") (\(String(format: "%.2f", Date().timeIntervalSince(t0) * 1000)) ms)")
+            if let c, flag("--run") || args.contains("--run") {
+                guard let p = Instant.prepare(c, privateApp: ProcessInfo.processInfo.environment["SIGHT_PRIVATE_APP"]) else { print("doesn't fit the front app → model"); exit(0) }
+                let t1 = Date()
+                print("\(await Instant.execute(p, since: Signals.nowMs())) in \(Int(Date().timeIntervalSince(t1) * 1000)) ms")
+            }
+            exit(0)
+        }
+        exit(Instant.selfTest())
+    case "say":   // speak a reply the way the agent does: sightd say "text"
+        guard args.count > 1 else { fail("usage: sightd say \"text\"") }
+        guard let line = Speech.brief(args[1...].joined(separator: " ")) else { print("(nothing to say)"); exit(0) }
+        print("saying: \(line)")
+        Speech.say(line)
+        await Speech.waitUntilDone(timeout: 20)
     case "do":   // single tool call for testing: sightd do <tool> '<json args>'
         guard args.count > 1 else { fail("usage: sightd do <tool> '{json}'") }
         let a = args.count > 2 ? ((try? JSONSerialization.jsonObject(with: Data(args[2].utf8))) as? [String: Any] ?? [:]) : [:]

@@ -33,15 +33,23 @@ enum Capture {
         cfg.height = Int(Double(display.height) * scale)
         cfg.showsCursor = false
         cfg.captureResolution = .best
-        let filter = SCContentFilter(display: display, excludingWindows: [])
-        let full = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
-        var frame = Frame(image: full, origin: (Double(bounds.minX), Double(bounds.minY)), scale: scale,
+        var frame: Frame
+        if Privacy.app != nil {
+            // Private mode: only that app's windows, composited at their screen positions.
+            let (img, origin) = try await Privacy.capture(display: display, content: content, scale: scale)
+            frame = Frame(image: img, origin: origin, scale: scale, app: app, windowTitle: title, isScreen: true)
+        } else {
+            let filter = SCContentFilter(display: display, excludingWindows: [])
+            let full = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
+            frame = Frame(image: full, origin: (Double(bounds.minX), Double(bounds.minY)), scale: scale,
                           app: app, windowTitle: title, isScreen: true)
+        }
         if window, let wf = windowFrame, wf.w > 50, wf.h > 50 {
-            // Only the part of the window on this display.
-            let x0 = max(wf.x, Double(bounds.minX)), y0 = max(wf.y, Double(bounds.minY))
-            let x1 = min(wf.x + wf.w, Double(bounds.maxX)), y1 = min(wf.y + wf.h, Double(bounds.maxY))
-            if x1 - x0 > 50, y1 - y0 > 50, let cropped = Imaging.crop(full, frame.toPixels(Box(x: x0, y: y0, w: x1 - x0, h: y1 - y0))) {
+            // Only the part of the window in the captured image (this display).
+            let fb = frame.bounds
+            let x0 = max(wf.x, fb.x), y0 = max(wf.y, fb.y)
+            let x1 = min(wf.x + wf.w, fb.x + fb.w), y1 = min(wf.y + wf.h, fb.y + fb.h)
+            if x1 - x0 > 50, y1 - y0 > 50, let cropped = Imaging.crop(frame.image, frame.toPixels(Box(x: x0, y: y0, w: x1 - x0, h: y1 - y0))) {
                 frame.image = cropped
                 frame.origin = (x0, y0)
             }

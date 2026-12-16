@@ -121,6 +121,41 @@ Measured with a warm session (2026-12-15, same tasks as before):
 | "Show me where week view is" (annotate, no click) | — | 5.2 s |
 | Steer mid-task (jazz → rain sounds) | — | 13 s total |
 
+## Instant commands, spoken replies, dry-run/guide, private mode
+
+Task lines on the session's stdin take optional fields (Dr Watson and the phone remote pass them through):
+
+```json
+{"t":"task","text":"…","voice":true,"mode":"dry-run","private_app":"Safari"}
+```
+
+- **Instant commands (no model).** Before a request goes to Claude, `Instant.swift` matches the *whole*
+  utterance (after trimming punctuation, "please", "can you"…) against a small grammar and runs it
+  directly in tens of ms: next/previous tab, new tab, close tab (browsers with 2+ tabs only), back /
+  forward (browsers, Finder, System Settings), scroll up/down (± "a bit" / "a lot"), scroll to top/bottom,
+  page up/down, play/pause (only a media app, or YouTube in a browser), volume up/down, mute/unmute,
+  undo/redo, copy/paste, open/launch/switch to `<app>` (exact installed app name only), minimize,
+  full screen, zoom in/out/reset (browsers, Preview, Maps). Anything else, anything compound ("scroll
+  down to the comments and reply"), or a command that doesn't fit the front app goes to Claude unchanged.
+  Events are the same (start → step → done, e.g. "Scrolled down (instant)"); the recorder logs
+  `kind: "instant"` and `index.jsonl` gets `"instant": true`. Stop and user-input checks still apply.
+  `SIGHT_INSTANT=0` turns it off. `sightd instant-test` checks the grammar; `sightd instant-test "phrase" --run` runs one.
+- **Spoken replies.** When a request finishes, its short final answer (first sentences, ≤ 25 words;
+  never "Done.") is spoken with the on-device `AVSpeechSynthesizer`; "Stopped." on cancel. Speech stops
+  at once on a new task, cancel, or Esc Esc. On by default only for `"voice": true` tasks;
+  `SIGHT_SPEAK=1` always, `SIGHT_SPEAK=0` never. `sightd say "text"` tries the voice.
+- **Dry run / guide.** `"mode": "dry-run"`: Claude may observe, but every acting tool (click, type, key,
+  scroll, drag, open, hover, and those inside `steps`) doesn't act; it marks its target on screen
+  ("1: click Search") and returns "dry-run: would click …". `"mode": "guide"`: the same gate, and
+  Claude is told to teach the steps with `annotate` for you to do yourself. The session passes the mode
+  to the MCP tools process per request through `~/Library/Caches/sight/task-<claude pid>.json`;
+  for a standalone `sightd mcp`, `SIGHT_MODE=dry-run|guide`.
+- **Private mode.** `"private_app": "<bundle id or app name>"` (or `SIGHT_PRIVATE_APP`): capture
+  (screenshots, observe, the live stream) includes only that app's windows (ScreenCaptureKit
+  `SCContentFilter` including just that app); no accessibility data is read from another front app;
+  clicks/drags/hovers/scrolls outside its windows (or covered by another window), typing or keys while
+  another app is in front, and opening any other app or URL are refused.
+
 ## Training data (recorded locally)
 
 Every agent request is recorded under `~/Library/Application Support/sight/datasets/agent/`:

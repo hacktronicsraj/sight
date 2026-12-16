@@ -303,6 +303,7 @@ final class EarlyRunner: @unchecked Sendable {
                     return
                 }
                 if k == 0 { r.startMs = Signals.nowMs() }
+                if k == 0 { TaskState.refresh() }   // this turn's mode (dry-run/guide/private) before anything acts
                 var out = r.out
                 lock.unlock()
                 op.callStartMs = r.startMs
