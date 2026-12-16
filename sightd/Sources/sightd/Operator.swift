@@ -81,7 +81,7 @@ final class Operator {
         if filter == nil || appChanged { lastElements = [:] }
         for (id, e) in zip(ids, shown) { lastElements[id] = e }
 
-        let focused = AX.focusedElement()
+        let focused = Privacy.allowsFrontApp ? AX.focusedElement() : nil
         var out = "app: \(s.frame.app) — window: \"\(s.frame.windowTitle ?? "")\" at (\(Int(f.x)),\(Int(f.y))) size \(Int(f.w))x\(Int(f.h))\n"
         if let fe = focused {
             let secure = fe.subrole == "AXSecureTextField"
@@ -486,7 +486,19 @@ final class Operator {
 
     // MARK: helpers
 
+    /// Gate for dry-run/guide (draw instead of act) and private mode: where an action would land.
+    func previewTarget(id: Int?, query: String?, x: Double?, y: Double?) async throws -> ((Double, Double), String) {
+        try await resolve(id: id, query: query, x: x, y: y)
+    }
+    func elementCenter(_ id: Int) -> (Double, Double)? { lastElements[id].map { ($0.box.midX, $0.box.midY) } }
+
     private func resolve(id: Int?, query: String?, x: Double?, y: Double?) async throws -> ((Double, Double), String) {
+        let r = try await resolveTarget(id: id, query: query, x: x, y: y)
+        try Privacy.check(r.0.0, r.0.1)   // private mode: only inside that app's windows
+        return r
+    }
+
+    private func resolveTarget(id: Int?, query: String?, x: Double?, y: Double?) async throws -> ((Double, Double), String) {
         if let id {
             guard let e = lastElements[id] else { throw SightError("unknown element id \(id); call observe again") }
             return ((e.box.midX, e.box.midY), e.text)

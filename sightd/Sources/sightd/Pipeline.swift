@@ -75,7 +75,11 @@ final class Pipeline {
             frame = try Capture.file(file)
         } else {
             var app = "", title: String?, wf: Box?
-            if useAX, AX.trusted {
+            if let p = Privacy.app, !Privacy.allowsFrontApp {
+                // Private mode with another app in front: no AX from it; the capture shows only p.
+                app = "\(p) (private mode; the front app is hidden)"
+                if let r = Privacy.running(p), let b = Instant.frontWindowBounds(r) { wf = Box(x: b.minX, y: b.minY, w: b.width, h: b.height) }
+            } else if useAX, AX.trusted {
                 let r = AX.frontmostWindow()
                 app = r.app; ax = r.nodes
                 if let w = ax.first(where: { $0.role == "AXWindow" }) {

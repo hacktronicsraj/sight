@@ -21,6 +21,7 @@ final class LiveScreen: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked S
     private var _lastChange = Date.distantPast
     private var _lastFrame = Date.distantPast
     private var starting = false
+    private var privacyKey = ""             // private mode's app when the stream started
     private let queue = DispatchQueue(label: "sight.live")
     static let gridW = 40, gridH = 26
 
@@ -34,8 +35,9 @@ final class LiveScreen: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked S
         lock.lock()
         region = window
         let needDisplay = window.flatMap { displayFor($0) } ?? CGMainDisplayID()
-        let restart = stream == nil || needDisplay != displayID
+        let restart = stream == nil || needDisplay != displayID || (Privacy.app ?? "") != privacyKey
         let busy = starting
+        if restart && !busy { privacyKey = Privacy.app ?? "" }
         lock.unlock()
         if restart && !busy { Task { await self.start(display: needDisplay) } }
     }
@@ -63,7 +65,8 @@ final class LiveScreen: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked S
             cfg.pixelFormat = kCVPixelFormatType_32BGRA
             cfg.showsCursor = false
             cfg.queueDepth = 3
-            let s = SCStream(filter: SCContentFilter(display: d, excludingWindows: []), configuration: cfg, delegate: self)
+            let filter = Privacy.filter(display: d, content: content) ?? SCContentFilter(display: d, excludingWindows: [])
+            let s = SCStream(filter: filter, configuration: cfg, delegate: self)
             try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
             try await s.startCapture()
             lock.lock(); stream = s; displayID = d.displayID; displayBounds = CGDisplayBounds(d.displayID); prev = []; lock.unlock()
