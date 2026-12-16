@@ -23,6 +23,7 @@ enum Agent {
       live screen waits for each app to react, and its local model checks every expect, stopping the batch only if
       something is off — so a long batch is safe and much faster than one tool call per action.
     - Results say "(no visible change)" when an action changed nothing on screen: it probably missed; look again.
+    - App commands: `menu` runs any menu-bar item by name (e.g. "Duplicate Tab", "Profiles > Work") in one call, no screenshot; observe lists an app's commands, browser tabs, and notes learned earlier. When you find a non-obvious way to do something, save one short line with `learn` (or learn id+name to name an element you had to hunt for).
     - Take shortcuts. Open apps and URLs directly with `open` instead of clicking through menus.
       URLs can carry the work: YouTube search https://www.youtube.com/results?search_query=WORDS ;
       YouTube timestamp: add &t=SECONDS to a watch URL (12:34 → t=754) ; Google https://www.google.com/search?q=WORDS ;

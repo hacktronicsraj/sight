@@ -48,8 +48,14 @@ enum MCP {
                          "items": ["type": "object", "properties": ["kind": str("circle (default), box, arrow, label"), "id": int("Element id"), "text": str("Label")]]],
               "seconds": num("How long to keep them on screen, default 30")], ["shapes"]),
         tool("clear_annotations", "Remove the annotations drawn by annotate.", [:], []),
+        tool("menu", "Run a menu-bar command of an app by its name, through accessibility (no screenshot, no pointer): nearly every Mac app command (New Tab, Duplicate Tab, New Window, Find, Show Sidebar, Export…). Fuzzy; give the path to disambiguate. observe lists the app's commands the first time.",
+             ["item": str("Menu item, e.g. 'Duplicate Tab' or 'File > New Window'"), "app": str("App name; default the frontmost app"),
+              "risky_reason": str("Set if the command deletes, sends, quits or is otherwise hard to undo")], ["item"]),
+        tool("learn", "Save a short how-to for an app (or a website) after you found a non-obvious way to do something, e.g. 'Profiles: click the avatar button at the top-right of the toolbar, then the profile name'. Shown in observe next time this app/site is in front. One line, no personal data. Or name an element for next time: id + name (e.g. id 61, name 'profile button').",
+             ["note": str("One short line"), "app": str("App name; default the frontmost app"), "site": str("Website domain for browser notes, e.g. 'github.com'"),
+              "id": int("Element id from the latest observe to remember"), "name": str("What to call that element, e.g. 'profile button'")], []),
         tool("steps", "Run several actions in one call, in order, then observe once. Use whenever you already know the next few actions (pressing a sequence of buttons, open → wait_for → type, cmd+l → type URL). Stops at the first failed or denied step. Element ids come from the latest observe; an observe inside the list refreshes them.",
-             ["steps": ["type": "array", "description": "Actions, each an object with a 'tool' (click, type, key, scroll, open, wait_for, observe, drag, hover) plus that tool's arguments, e.g. {\"tool\":\"click\",\"id\":7}. Add \"expect\" to say what should be true after a step (e.g. \"the compose window is open\", or exact text in quotes: \"'Message sent'\"); a fast local model checks it on the live screen and stops the batch there if it isn't, so you can safely send longer batches.",
+             ["steps": ["type": "array", "description": "Actions, each an object with a 'tool' (click, type, key, scroll, open, wait_for, observe, drag, hover, menu) plus that tool's arguments, e.g. {\"tool\":\"click\",\"id\":7}. Add \"expect\" to say what should be true after a step (e.g. \"the compose window is open\", or exact text in quotes: \"'Message sent'\"); a fast local model checks it on the live screen and stops the batch there if it isn't, so you can safely send longer batches.",
                         "items": ["type": "object", "properties": ["tool": str("Tool name"), "expect": str("Optional: what should be true after this step")], "required": ["tool"]]],
               "observe_after": ["type": "boolean", "description": "Observe at the end (default true)"],
               "filter": str("Optional filter for that final observe")], ["steps"]),
@@ -148,6 +154,8 @@ enum MCP {
         case "camera": return try await op.camera(question: s("question"))
         case "annotate": return try await op.annotate(a["shapes"] as? [[String: Any]] ?? [], seconds: n("seconds") ?? 30)
         case "clear_annotations": Overlay.clearAnnotations(); return .init(text: "cleared")
+        case "menu": return try await op.menu(app: s("app"), item: s("item") ?? "", reason: s("risky_reason"))
+        case "learn": return try await op.learn(app: s("app"), site: s("site"), note: s("note"), id: i("id"), name: s("name"))
         case "steps":
             guard let list = a["steps"] as? [[String: Any]], !list.isEmpty else { throw SightError("steps: give a non-empty list") }
             return try await runSteps(list, from: 0, out: [], a, op)
@@ -155,7 +163,7 @@ enum MCP {
         }
     }
 
-    static let stepTools: Set<String> = ["click", "type", "key", "scroll", "open", "wait_for", "observe", "drag", "hover"]
+    static let stepTools: Set<String> = ["click", "type", "key", "scroll", "open", "wait_for", "observe", "drag", "hover", "menu"]
     static let maxSteps = 25
 
     /// Runs one element of a `steps` batch (also used by Early for steps started while Claude is

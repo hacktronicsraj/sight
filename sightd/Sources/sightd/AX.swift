@@ -45,6 +45,11 @@ enum AX {
     /// Walks the focused window of the frontmost app.
     static func frontmostWindow(maxNodes: Int = 3000, maxDepth: Int = 40) -> (app: String, nodes: [AXNode]) {
         guard let app = NSWorkspace.shared.frontmostApplication else { return ("", []) }
+        return focusedWindow(of: app, maxNodes: maxNodes, maxDepth: maxDepth)
+    }
+
+    /// Walks the focused window of `app`.
+    static func focusedWindow(of app: NSRunningApplication, maxNodes: Int = 3000, maxDepth: Int = 40) -> (app: String, nodes: [AXNode]) {
         let appEl = AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetMessagingTimeout(appEl, 0.5)
         // Chrome/Electron only build their tree once an AT says hello.
@@ -229,9 +234,9 @@ enum AX {
         return r == .success || r == .cannotComplete
     }
 
-    private static func nonEmpty(_ s: String?) -> String? { (s?.isEmpty ?? true) ? nil : s }
+    static func nonEmpty(_ s: String?) -> String? { (s?.isEmpty ?? true) ? nil : s }
 
-    private static func attr<T>(_ el: AXUIElement, _ name: String) -> T? {
+    static func attr<T>(_ el: AXUIElement, _ name: String) -> T? {
         var ref: CFTypeRef?
         guard AXUIElementCopyAttributeValue(el, name as CFString, &ref) == .success, let ref else { return nil }
         if T.self == AXValue.self { return (CFGetTypeID(ref) == AXValueGetTypeID()) ? (ref as! T) : nil }

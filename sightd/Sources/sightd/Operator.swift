@@ -27,6 +27,14 @@ final class Operator {
     /// Icon labels from the vision model, by element id (cleared on each observe).
     private var iconNames: [Int: String] = [:]
 
+    // Learned app knowledge (AppMap.swift, Landmarks.swift): what was already shown this task,
+    // and a find that fell back to a screenshot (the next click names that element).
+    private var menuShown = Set<String>()
+    private var notesShown = Set<String>()
+    private var knowledgeTurn = -1
+    private var pendingAlias: (query: String, bundle: String, at: Date)?
+    private var lastSite: String?
+
     init(pipeline: Pipeline) { self.pipeline = pipeline }
 
     /// Label of an element from the latest observe (Early uses it to skip risky clicks).
@@ -71,8 +79,12 @@ final class Operator {
                 for (i, n) in names { els[i].text = n; els[i].source = "icon" }
             }
         }
+        // Browser tab strip: listed compactly on its own line (titles come straight from AX).
+        let tabBoxes = Set(Landmarks.windowTabs(s.ax).map { "\(Int($0.x))|\(Int($0.y))|\(Int($0.w))" })
+        func isTab(_ e: Located) -> Bool { (e.role == "AXRadioButton" || e.role == "AXTab") && tabBoxes.contains("\(Int(e.box.x))|\(Int(e.box.y))|\(Int(e.box.w))") }
         if let filter, !filter.isEmpty {
-            els = els.filter { Match.score(query: filter, name: $0.text, role: $0.role) > 0 }
+            let wantsTabs = Set(Match.tokens(filter)).isSubset(of: ["tab", "tabs", "strip", "browser"])
+            els = els.filter { Match.score(query: filter, name: $0.text, role: $0.role) > 0 || (wantsTabs && isTab($0)) }
         }
         // Drop exact duplicates (same name + role + place).
         var seen = Set<String>()
@@ -93,8 +105,19 @@ final class Operator {
         if Self.authApps.contains(s.frame.app) || IsSecureEventInputEnabled() {
             out += "note: a password / system authentication prompt is active; only the user can complete it. Use handoff.\n"
         }
-        out += "elements (\(shown.count) of \(els.count)\(filter.map { ", filter '\($0)'" } ?? "")) — id role \"name\" @center:\n"
-        for (i, e) in shown.enumerated() {
+        out += knowledgeHeader(s, filter: filter)
+        let tabIdx = shown.indices.filter { isTab(shown[$0]) }
+        if !tabIdx.isEmpty {
+            let sel = Dictionary(Landmarks.windowTabs(s.ax).map { ("\(Int($0.x))|\(Int($0.y))", Landmarks.isSelected($0.element)) }, uniquingKeysWith: { $0 || $1 })
+            let list = tabIdx.prefix(40).map { i -> String in
+                let e = shown[i], cur = sel["\(Int(e.box.x))|\(Int(e.box.y))"] == true
+                return "[\(ids[i])]\(cur ? "*" : "") \"\(e.text.prefix(60))\""
+            }
+            out += "tabs (\(tabIdx.count), left to right; * = current; click an id to switch): " + list.joined(separator: " · ") + "\n"
+        }
+        out += "elements (\(shown.count - tabIdx.count) of \(els.count - tabIdx.count)\(filter.map { ", filter '\($0)'" } ?? "")) — id role \"name\" @center:\n"
+        let tabSet = Set(tabIdx)
+        for (i, e) in shown.enumerated() where !tabSet.contains(i) {
             let id = ids[i]
             let name = e.text.isEmpty ? "(no label)" : e.source == "icon" ? "icon(guess):\"\(e.text.prefix(40))\"" : "\"\(e.text.prefix(70))\""
             let val = e.value.map { " = \"\($0.prefix(120))\"" } ?? ""
@@ -162,9 +185,20 @@ final class Operator {
     }
 
     func find(_ q: String) async throws -> Result {
+        // Fast path: learned landmarks and AX labels on the live tree (no capture, no OCR).
+        if let (hit, app) = quickResolve(q), let el = hit.node.element {
+            let n = hit.node
+            let id = max(nextID, (lastElements.keys.max() ?? 0) + 1); nextID = id + 1
+            let label = n.name
+            lastElements[id] = Located(text: label, role: n.role, box: Box(x: n.x, y: n.y, w: n.w, h: n.h), source: "ax", axElement: el)
+            lastApp = app.name
+            return Result(text: "[\(id)] \(short(n.role)) \"\(label.prefix(70))\" @(\(Int(n.x + n.w / 2)),\(Int(n.y + n.h / 2))) via \(hit.how) (live accessibility tree)")
+        }
         let c = try await pipeline.locate(q, in: try await pipeline.snapshot(), useVLM: Operator.localVLM)
         if c.target == nil || (c.target?.confidence ?? 0) < 0.6, !Operator.localVLM {
             // Not found by label: a marked screenshot lets the planner pick it (fast; no local model).
+            // The element the planner clicks next gets this query as a learned name.
+            if let app = AppRef.front() { pendingAlias = (q, app.bundle, Date()) }
             _ = try await observe(filter: nil)
             var shot = try await screenshot(marks: true)
             shot.text = "No element matches '\(q)' by name. Pick the right numbered box in this image and click its id, or click by x,y.\n" + shot.text
@@ -400,8 +434,21 @@ final class Operator {
     }()
 
     /// target: element id from observe/find, or a description to locate, or explicit x,y.
+    /// A successful click on an accessibility element is remembered as a landmark of the app/site.
     func click(id: Int?, query: String?, x: Double?, y: Double?, button: String, count: Int, reason: String?) async throws -> Result {
         let (pt0, label, el) = try await resolveAX(id: id, query: query, x: x, y: y)
+        let alias = query ?? pendingAlias.flatMap { p in
+            Date().timeIntervalSince(p.at) < 180 && p.bundle == AppRef.front()?.bundle && id != nil ? p.query : nil
+        }
+        pendingAlias = nil
+        let r = try await clickResolved(pt0, label, el, button: button, count: count, reason: reason)
+        if !r.isError, let el, let app = AppRef.front(), Privacy.allowsFrontApp, !Risk.messagingApps.contains(app.name) {
+            Landmarks.record(el, app: app, label: label, alias: alias, site: lastSite)
+        }
+        return r
+    }
+
+    private func clickResolved(_ pt0: (Double, Double), _ label: String, _ el: AXUIElement?, button: String, count: Int, reason: String?) async throws -> Result {
         // The risk gate comes first, whichever lane runs the click.
         let risky = reason.map({ "\($0)" }) ?? Risk.forClick(label: label, role: nil)
         if let why = risky {
@@ -655,6 +702,135 @@ final class Operator {
         return Result(text: "showing \(out.count) annotation(s) for \(Int(seconds))s" + (notes.isEmpty ? "" : " (\(notes.joined(separator: "; ")))"))
     }
 
+    // MARK: learned app knowledge
+
+    /// Landmarks + AX labels on the live front window: ~50-150 ms, no capture or OCR.
+    /// nil = not sure; the caller falls back to the full pipeline.
+    private func quickResolve(_ q: String) -> (Landmarks.Hit, AppRef)? {
+        guard AX.trusted, Privacy.allowsFrontApp, let app = AppRef.front() else { return nil }
+        let t0 = Date()
+        let (_, nodes) = AX.frontmostWindow()
+        let site = Landmarks.site(nodes, app: app)
+        lastSite = site
+        let hit = Landmarks.resolve(q, app: app, nodes: nodes, site: site)
+        log("quickResolve '\(q)': \(hit?.how ?? "no") in \(Int(Date().timeIntervalSince(t0) * 1000)) ms (\(nodes.count) nodes)")
+        return hit.map { ($0, app) }
+    }
+
+    /// Lines for observe's header: the site, the app's menu commands (once per app per task) and
+    /// the notes learned for the app / site (once per task, and again when the app or site changes).
+    private func knowledgeHeader(_ s: Pipeline.Snapshot, filter: String?) -> String {
+        guard Knowledge.enabled, Privacy.allowsFrontApp, let app = AppRef.front(), app.name == s.frame.app else { return "" }
+        if TaskState.turn != knowledgeTurn { knowledgeTurn = TaskState.turn; menuShown = []; notesShown = [] }
+        var out = ""
+        let site = Landmarks.site(s.ax, app: app)
+        lastSite = site
+        if let site { out += "site: \(site)\n" }
+        if !menuShown.contains(app.bundle) {
+            menuShown.insert(app.bundle)
+            let items = MenuMap.entries(app)
+            let sum = MenuMap.summary(items)
+            if !sum.isEmpty { out += "menu commands (some of \(items.count); run any menu-bar item by name with the menu tool): \(sum)\n" }
+        }
+        for scope in [""] + (site.map { [$0] } ?? []) {
+            let key = app.bundle + "|" + scope
+            guard !notesShown.contains(key) else { continue }
+            notesShown.insert(key)
+            let notes = Notes.list(app, scope: scope)
+            guard !notes.isEmpty else { continue }
+            out += "notes for \(scope.isEmpty ? app.name : scope) (learned earlier; verify on screen):\n" + notes.map { "  - \($0)\n" }.joined()
+            Notes.markUsed(app, scope: scope)
+        }
+        return out
+    }
+
+    /// Runs a menu-bar command through accessibility (no screenshots, no pointer).
+    func menu(app appName: String?, item: String, reason: String? = nil) async throws -> Result {
+        guard AX.trusted else { throw SightError("accessibility permission missing") }
+        guard let app = appName.flatMap(AppRef.named) ?? (appName == nil ? AppRef.front() : nil) else {
+            return Result(text: "app '\(appName ?? "")' is not running; open it first", isError: true)
+        }
+        if let p = Privacy.app, !Privacy.matches(app.running, p) {
+            return Result(text: "private mode: refused — only \(p) may be acted on.", isError: true)
+        }
+        var items = MenuMap.entries(app)
+        var ranked = MenuMap.match(item, in: items)
+        var live: AXUIElement?
+        // Not in the cached map, or not where the map says: crawl again (menus change at runtime).
+        if ranked.first.map({ MenuMap.liveItem(app.pid, path: $0.entry.path) == nil }) ?? true {
+            items = MenuMap.entries(app, refresh: true)
+            ranked = MenuMap.match(item, in: items)
+        }
+        guard let top = ranked.first else {
+            let near = items.filter { Match.score(query: item, name: $0.title) > 0.3 }.prefix(6).map(\.display)
+            return Result(text: "no menu item matches '\(item)' in \(app.name)." + (near.isEmpty ? "" : " Closest: " + near.joined(separator: "; ")), isError: true)
+        }
+        // Ambiguous: several different items score the same (e.g. "Close" → Close Window / Close Tab).
+        let ties = ranked.filter { $0.score >= top.score - 0.04 && $0.entry.path != top.entry.path && ($0.entry.enabled || !top.entry.enabled) }
+        if !ties.isEmpty, MenuMap.norm(top.entry.title) != MenuMap.norm(item.components(separatedBy: ">").last ?? item) {
+            return Result(text: "'\(item)' matches several menu items in \(app.name): " + ([top] + ties).prefix(6).map { $0.entry.display }.joined(separator: "; ") + ". Say which (e.g. \"\(top.entry.path.joined(separator: " > "))\").", isError: true)
+        }
+        let path = top.entry.path, shown = top.entry.display
+        live = MenuMap.liveItem(app.pid, path: path)
+        guard let el = live else { return Result(text: "menu item \(shown) is not in \(app.name)'s menu bar right now", isError: true) }
+        guard MenuMap.isEnabled(el) else {
+            return Result(text: "menu item \(shown) is disabled right now in \(app.name) (it needs a different selection or window)", isError: true)
+        }
+        let leaf = item.components(separatedBy: CharacterSet(charactersIn: ">→›")).last?.trimmingCharacters(in: .whitespaces) ?? item
+        let exact = MenuMap.norm(top.entry.title) == MenuMap.norm(leaf)
+        let risky = reason ?? Risk.forMenu(path)
+        // A fuzzy match must never run a risky command ("Close Tab" ≠ "Close Other Tabs").
+        if let why = risky, !exact {
+            return Result(text: "'\(item)' is closest to \(shown), which is risky (\(why)); not run. If that is really what you want, call menu with its exact name.", isError: true)
+        }
+        if TaskState.current.noActing {
+            return Result(text: "dry-run: would choose \(shown) in \(app.name)'s menu bar")
+        }
+        if let why = risky {
+            guard Risk.confirm(title: "Allow this menu command?", detail: "\(why)\nin \(app.name)") else {
+                return Result(text: "DENIED by the user: \(why). Do not retry; ask what to do instead or stop.", isError: true)
+            }
+        }
+        try await beforeAction("Menu: \(path.joined(separator: " > "))", pointerLane: false)
+        let t0 = Date()
+        let pressed = AX.press(el)
+        switch pressed {
+        case .done, .timedOut:
+            let note = await settled(t0, fallback: 0.4)
+            return Result(text: "chose \(shown) in \(app.name) via accessibility" + (exact ? "" : " (closest match to '\(item)')") + note + (app.name != frontApp() ? " (\(app.name) is not in front)" : ""))
+        case .unsupported(let w):
+            return Result(text: "couldn't press \(shown): \(w)" + (top.entry.shortcut.map { "; try key \($0)" } ?? ""), isError: true)
+        case .failed(_, let code):
+            return Result(text: "\(app.name) refused \(shown) (AX error \(code))" + (top.entry.shortcut.map { "; try key \($0)" } ?? ""), isError: true)
+        }
+    }
+
+    /// Saves a how-to note for an app (and site), or names an element from the last observe as a landmark.
+    func learn(app appName: String?, site: String?, note: String?, id: Int?, name: String?) async throws -> Result {
+        guard let app = appName.flatMap(AppRef.named) ?? AppRef.front() else {
+            return Result(text: "app '\(appName ?? "")' is not running; notes are kept per running app", isError: true)
+        }
+        if Risk.messagingApps.contains(app.name), id != nil {
+            return Result(text: "not learning elements in messaging apps (private)", isError: true)
+        }
+        var said: [String] = []
+        let scope = site.map { s -> String in
+            var h = s.lowercased().trimmingCharacters(in: .whitespaces)
+            if let u = URL(string: h.contains("://") ? h : "https://" + h), let host = u.host { h = host }
+            return h.hasPrefix("www.") ? String(h.dropFirst(4)) : h
+        } ?? ""
+        if let note, !note.isEmpty {
+            said.append("note for \(scope.isEmpty ? app.name : scope): " + Notes.add(app, scope: scope, text: note))
+        }
+        if let id, let name, !name.isEmpty {
+            guard let e = lastElements[id], let el = e.axElement else { return Result(text: "unknown id \(id) (or not an accessibility element); observe again", isError: true) }
+            Landmarks.record(el, app: app, label: e.text, alias: name, site: lastSite)
+            said.append("landmark '\(name)' → \"\(e.text.prefix(50))\"")
+        }
+        guard !said.isEmpty else { return Result(text: "give a note (or an id and a name)", isError: true) }
+        return Result(text: said.joined(separator: "; "))
+    }
+
     // MARK: helpers
 
     /// Gate for dry-run/guide (draw instead of act) and private mode: where an action would land.
@@ -685,6 +861,10 @@ final class Operator {
         }
         if let x, let y { return ((x, y), "", nil) }
         if let q = query, !q.isEmpty {
+            if let (hit, _) = quickResolve(q), let el = hit.node.element {
+                let n = hit.node
+                return ((n.x + n.w / 2, n.y + n.h / 2), n.name, el)
+            }
             let c = try await pipeline.locate(q, in: try await pipeline.snapshot())
             guard let t = c.target, t.confidence >= 0.5 else { throw SightError("could not find '\(q)' confidently; observe and pick an id") }
             return ((t.x, t.y), t.label, t.source == "ax" ? t.axElement : nil)

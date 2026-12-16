@@ -45,7 +45,7 @@ claude mcp add sight -- ~/Personal/sight/sightd/.build/release/sightd mcp
 ```
 
 Tools: `observe`, `find`, `ask`, `screenshot` (eyes) and `click`, `type`, `key`, `scroll`,
-`open`, `wait_for`, `drag`, `hover` (hands); `steps`, which runs several actions in one call and
+`open`, `wait_for`, `drag`, `hover`, `menu` (hands); `learn` (remember a how-to or an element); `steps`, which runs several actions in one call and
 then observes once; and `handoff`, which pauses for things only you can do (sign-in, 2FA, a
 password, an admin or Touch ID prompt), shows them in Dr Watson's notch, and continues when you
 press Allow.
@@ -155,6 +155,60 @@ Task lines on the session's stdin take optional fields (Dr Watson and the phone 
   `SCContentFilter` including just that app); no accessibility data is read from another front app;
   clicks/drags/hovers/scrolls outside its windows (or covered by another window), typing or keys while
   another app is in front, and opening any other app or URL are refused.
+
+## Learned app knowledge: menus, landmarks, notes
+
+Sight learns the layout of the apps you use instead of rediscovering it with screenshots. Knowledge is a
+fast path and a hint: everything is resolved against the live accessibility tree before acting.
+Stored per app in `~/Library/Application Support/sight/apps/<bundle-id>.json` (private, outside the repo;
+`SIGHT_APPMAP=0` turns reading and writing off).
+
+- **Menu map + `menu` tool.** The app's menu bar is crawled through AX (titles, enabled state, shortcuts
+  from AXMenuItemCmdChar/Modifiers; ~0.2 s for Chrome's 280 items), cached per app version, and crawled
+  again when the version changes or an item isn't where the map says. `menu {"item": "Duplicate Tab"}` or
+  `{"item": "File > New Window", "app": "Google Chrome"}` presses the item with AXPress, no pointer or
+  screenshot. Matching is fuzzy, but ambiguous names ("Close") come back as a list, disabled items say
+  so, and risky items (Quit, Close All/Other, Delete, Empty, Send, Log Out, Clear…) need their exact name
+  and go through the same countdown as risky clicks. The first observe of an app in each task adds a
+  short "menu commands" line. `menu` also works inside `steps`.
+- **Landmarks.** A successful click on an AX element records its signature: role, label, AXIdentifier,
+  ancestry (nearest non-group ancestor roles, e.g. `AXToolbar>AXButton`), offset from the window's
+  left/top and right edges, hit/miss counts, and what the planner called it. Elements inside web pages
+  are kept per site (from the browser's address bar). When `find` falls back to a marked screenshot, the
+  element the planner clicks next gets the query as a name ("profile button"); `learn {id, name}` names
+  one explicitly. `find` and `click(query:)` try landmarks, then plain AX labels, on the live tree before
+  capturing and OCRing the screen. A landmark that matches with a new label (another Chrome profile) is
+  updated; one that stops matching loses trust and is dropped after repeated misses.
+- **Notes.** `learn {"note": "...", "app"?, "site"?}` saves a one-line how-to; near-duplicates replace
+  each other, at most 15 per app or site. Observe shows an app's (and site's) notes the first time it is in
+  front in a task. `python3 scripts/learn_from_runs.py [--app X]` scans recorded runs and prints candidate
+  notes and landmark names for review; it writes nothing.
+- **Browser tabs.** Observe lists the window's tab strip on one line straight from AX
+  (`tabs (20; * = current): [1] "Sids Farm Mail" · …`), so tab questions need no hovering or screenshots.
+
+File format:
+
+```json
+{"bundle": "com.google.Chrome", "app": "Google Chrome", "version": "159.0.8154.59 (8154.59)",
+ "menuVersion": "159.0.8154.59 (8154.59) #2", "menuCrawled": 1797453000,
+ "menu": [{"path": ["Tab", "Duplicate Tab"], "enabled": true, "shortcut": null},
+          {"path": ["File", "New tab"], "enabled": true, "shortcut": "⌘T"}],
+ "landmarks": [{"scope": "", "role": "AXButton", "label": "Work", "identifier": null,
+                "ancestry": "AXToolbar>AXButton", "dx": 1385, "dy": 63, "dxr": 85, "w": 80, "h": 34,
+                "aliases": ["profile button"], "hits": 3, "misses": 0, "last": 1797453369}],
+ "notes": [{"scope": "", "text": "…", "added": 1797453000, "uses": 2}]}
+```
+
+Measured 2026-12-17 (tool calls through `sightd mcp`; agent runs end to end):
+
+| Task | Before | Now |
+|---|---|---|
+| find "profile button" in Chrome | 1.4 s, then a marked screenshot for the planner to pick from | 0.10 s (learned landmark) |
+| find "gym playlist" in Spotify (the playlist is "Jim") | 1.9 s + marked screenshot | 0.24 s (learned landmark) |
+| click Spotify sidebar item "Winter night" by name | 7.0 s (two exact AX names → local vision model) | 0.8 s (live AX labels, AXPress) |
+| Chrome New Tab / Close Tab / Duplicate Tab | no tool (keys, or right-click → observe → click) | `menu`: 0.47 s each |
+| agent: "duplicate the current tab, then close the duplicate" | 31 s | 12 s |
+| agent: "list the titles of the first 3 tabs" | gave up after hovering + screenshotting each tab (40 s+) | 5 s |
 
 ## Training data (recorded locally)
 
