@@ -88,9 +88,16 @@ do {
         guard args.count > 1 else { fail("usage: sightd agent \"<task>\" [--json] [--model m] | sightd agent --session [--json]") }
         let code = try await Agent.run(task: args[1...].joined(separator: " "), json: jsonOut, model: modelOpt)
         exit(code)
+    case "route-test":     // the model router (fast vs strong) against known requests; or: sightd route-test "request"
+        if args.count > 1 {
+            let c = Router.route(args[1...].joined(separator: " "))
+            print("\(c.tier.rawValue) → \(Router.model(c.tier)) (\(c.reason))")
+            exit(0)
+        }
+        exit(Router.selfTest())
     case "instant-test":   // the instant-command grammar against known phrases; or: sightd instant-test "phrase"
         if args.count > 1 {
-            let phrase = args[1...].joined(separator: " ")
+            let phrase = args[1...].filter { $0 != "--run" }.joined(separator: " ")
             let t0 = Date()
             let c = Instant.parse(phrase)
             print("\(Instant.normalize(phrase)) → \(c?.name ?? "model") (\(String(format: "%.2f", Date().timeIntervalSince(t0) * 1000)) ms)")
