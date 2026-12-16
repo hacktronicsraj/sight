@@ -121,6 +121,67 @@ Measured with a warm session (2026-12-15, same tasks as before):
 | "Show me where week view is" (annotate, no click) | — | 5.2 s |
 | Steer mid-task (jazz → rain sounds) | — | 13 s total |
 
+### When is an action done? (settling)
+
+After every action Sight waits for the app to finish reacting. `SIGHT_SETTLE=smart` (default)
+combines several signals; `SIGHT_SETTLE=classic` is the old rule (pixels only: 0.3 s without a
+change on the 40×26 grid, 0.6 s without any change = "no visible change").
+
+- **Accessibility notifications** (`AXWatch.swift`): one AXObserver per app (value, focus, created,
+  destroyed, title, layout, selection, window, menu, `AXLoadComplete`), subscribed once, kept for the
+  8 most recent apps. A source that was already repeating before the action, or repeats more than 3
+  times after it (a video's time slider), doesn't count. A small change (≤ 12 grid cells) that the
+  app confirmed through accessibility is done once the pixels have been still for 0.12 s.
+- **Learned quiet window per app** (`~/Library/Caches/sight/settle-history.json`): the longest pause
+  seen inside a settle, ×1.5 + 50 ms, separately for small and big (> 25% of the window) changes and
+  per action kind. Only settles run with the full window are trusted for this, and every sixth settle
+  runs with the full window again, so an app that gets slower is noticed. Calculator and System
+  Settings end up at 0.12–0.16 s instead of 0.3 s; Chrome page loads keep the full window.
+  `SIGHT_SETTLE_LEARN=0` turns it off.
+- **Page loads**: `open` with a web URL in a browser, and Return in the address bar, wait for the
+  browser's `AXLoadComplete` (or the web area's AXLoaded / AXLoadingProgress / AXElementBusy) before
+  the quiet window can end, up to 6 s.
+- **Ambient animation is ignored**: grid cells that keep changing (gaps < 0.6 s) for over 1 s before
+  the action (a playing video, a spinner, a caret) never count; ones that start after it are ignored
+  once the app's accessibility tree has been quiet for 0.5 s (or the page has loaded). After 1.5 s, if
+  only ≤ 5% of the window is still changing and the app is quiet, it's done ("local-animation").
+  Animation that stops after the action (a video paused) counts as a visible change.
+- The baseline is re-taken when the watched window changes, so the first action after an `observe`
+  no longer reports a change that was only the region switch.
+- **`wait_for` text** checks the front window's accessibility text (one batched AX call per element,
+  ≤ 0.15 s) on every screen change or AX notification, and the full read (AX + OCR) at most once a
+  second. Text inside editable fields (the address bar holding the URL just typed) and a page title
+  that is still the URL no longer count as found.
+- `steps` no longer sleeps a fixed 0.3 s before its final observe when the live stream is running.
+- Without a live stream (`SIGHT_LIVE=0`, or the stream not running) the old fixed sleeps stay.
+  `SIGHT_AXWATCH=0` turns the accessibility notifications off.
+
+`SIGHT_TIMING=file.jsonl` logs a `settle` event per wait (kind, app, waited, end reason: quiet,
+no-change, max, local-animation, ax-digest, fallback; first/last pixel and AX change; cells changed
+and masked; quiet window used). `sightd settle-bench scripts/settle-tasks.json [runs]` runs scripted tool calls (the tasks below) in
+one warm process and prints per-task times and checks (`BENCH_VERBOSE=1` per step);
+`sightd settle-probe [app] [seconds]` prints an app's AX notifications, page-load state and screen
+changes live.
+
+Measured 2026-12-17, 5 runs per task, classic then smart back to back with the same binary (task
+time = from the first step to the last step returning; YouTube runs open a new tab each time):
+
+| Task | classic median / p90 | smart median / p90 | correct (classic → smart) |
+|---|---|---|---|
+| Calculator 12 × 7 by AX button presses (6 clicks) | 1.72 / 1.77 s | 1.26 / 1.33 s | 5/5 → 5/5 |
+| Calculator `steps` [escape, type "12*7="] + observe | 1.24 / 1.27 s | 0.81 / 0.91 s | 5/5 → 5/5 |
+| System Settings sidebar: General → Network → Battery | 1.63 / 1.73 s | 1.24 / 1.30 s | 5/5 → 5/5 |
+| Finder: open Downloads, ⇧⌘O, ⌥⌘L | 2.35 / 2.41 s | 2.29 / 2.34 s | 5/5 → 5/5 |
+| Chrome: open youtube.com, "/", type "lofi hip hop" + Return | 8.44 / 8.46 s | 3.09 / 3.40 s | 4/5 → 5/5 |
+| Chrome: open a YouTube results URL + `wait_for` | 1.52 / 2.49 s | 2.07 / 2.12 s | 5/5 → 5/5 |
+
+All settles: median 489 → 418 ms, p90 2.52 → 1.52 s; settles that hit the max went from 14 of 99
+to 0 of 100. `wait_for` that finds its text: 578 → 95 ms. Classic's YouTube failure is the flakiness
+this fixes: `open` called the page settled at 0.84 s, before YouTube's scripts ran, so "/" did
+nothing and the search never happened; three other classic runs waited the full 5 s + 2.5 s
+because the home page kept animating. In smart mode `open` waits for the page load (≈ 2 s), which is
+why the `wait_for` task is slower to *open* but its text is already there.
+
 ## Instant commands, spoken replies, dry-run/guide, private mode
 
 Task lines on the session's stdin take optional fields (Dr Watson and the phone remote pass them through):

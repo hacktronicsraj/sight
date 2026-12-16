@@ -226,19 +226,56 @@ final class Operator {
 
     func waitFor(_ text: String, timeout: Double) async throws -> Result {
         let deadline = Date().addingTimeInterval(min(timeout, 30))
+        let smart = LiveScreen.mode == "smart" && !text.isEmpty
+        if smart { AXWatch.shared.ensureFront() }
+        var lastFull = Date.distantPast
         repeat {
             let seen = Date()
-            let s = try await freshSnapshot()
-            let all = pipeline.context(s).elements + s.ocr
-            if let hit = all.first(where: { $0.text.localizedCaseInsensitiveContains(text) }) {
-                return Result(text: "found \"\(hit.text.prefix(70))\" @(\(Int(hit.box.midX)),\(Int(hit.box.midY))) in \(s.frame.app)")
+            // Cheap first: the front window's accessibility text, on every change (no capture, no OCR).
+            if smart, LiveScreen.shared.running, Privacy.allowsFrontApp, let hit = Self.waitHit(text, in: AXWatch.frontTexts().items) {
+                Timing.log("wait_for", ["how": "ax", "ms_taken": Int(Date().timeIntervalSince(deadline.addingTimeInterval(-min(timeout, 30))) * 1000)])
+                startPrefetch()
+                return Result(text: "found \"\(hit.text.prefix(70))\" @(\(Int(hit.box.midX)),\(Int(hit.box.midY))) in \(frontApp())")
+            }
+            // Then the full read (accessibility + OCR), at most once a second in smart mode.
+            if !smart || !LiveScreen.shared.running || Date().timeIntervalSince(lastFull) >= 1.0 {
+                lastFull = Date()
+                let s = try await freshSnapshot()
+                let all = pipeline.context(s).elements + s.ocr
+                if let hit = smart ? Self.waitHit(text, in: all) : all.first(where: { $0.text.localizedCaseInsensitiveContains(text) }) {
+                    Timing.log("wait_for", ["how": "snapshot", "ms_taken": Int(Date().timeIntervalSince(deadline.addingTimeInterval(-min(timeout, 30))) * 1000)])
+                    return Result(text: "found \"\(hit.text.prefix(70))\" @(\(Int(hit.box.midX)),\(Int(hit.box.midY))) in \(s.frame.app)")
+                }
             }
             try checkStopped()
-            // Re-check as soon as the screen changes (or every 0.6 s without a live stream).
-            if LiveScreen.shared.running { _ = await LiveScreen.shared.nextChange(after: seen, timeout: 1.5) }
-            else { try await Task.sleep(nanoseconds: 600_000_000) }
+            // Re-check as soon as the screen or the app's accessibility tree changes (or every 0.6 s without a live stream).
+            if LiveScreen.shared.running {
+                let left = deadline.timeIntervalSinceNow
+                if smart { _ = await LiveScreen.shared.nextChangeOrAX(after: seen, pid: NSWorkspace.shared.frontmostApplication?.processIdentifier, timeout: max(0.05, min(0.5, left))) }
+                else { _ = await LiveScreen.shared.nextChange(after: seen, timeout: 1.5) }
+            } else { try await Task.sleep(nanoseconds: 600_000_000) }
         } while Date() < deadline
         return Result(text: "timed out after \(Int(timeout))s waiting for \"\(text)\"", isError: true)
+    }
+
+    /// A wait_for match that means the text is really shown: not text in an editable field (the
+    /// address bar holds the URL just typed), nor on-screen text inside one, nor a page or window
+    /// title that is still only the URL (a page that hasn't loaded yet).
+    static func waitHit(_ text: String, in items: [Located]) -> Located? {
+        let editable: Set<String> = ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField", "AXSecureTextField"]
+        let fields = items.filter { $0.source == "ax" && editable.contains($0.role ?? "") }.map(\.box)
+        return items.first { e in
+            guard e.text.localizedCaseInsensitiveContains(text) else { return false }
+            if e.source == "ax", editable.contains(e.role ?? "") { return false }
+            if e.source != "ax", fields.contains(where: { $0.contains(e.box.midX, e.box.midY) }) { return false }
+            if ["AXWebArea", "AXWindow"].contains(e.role ?? ""), Self.looksLikeURL(e.text) { return false }
+            return true
+        }
+    }
+
+    static func looksLikeURL(_ s: String) -> Bool {
+        let t = s.split(separator: " ").first.map(String.init) ?? s
+        return t.contains("://") || t.range(of: #"^[\w-]+(\.[\w-]+)+(/\S*)?$"#, options: .regularExpression) != nil
     }
 
     // MARK: live screen
@@ -274,37 +311,43 @@ final class Operator {
     }
 
     /// Wait for the app to react (screen settles), then prefetch. Returns a note for the planner.
-    private func settled(_ t0: Date, atLeast: Double = 0.15, quiet: Double = 0.3, max: Double = 2.5, fallback: Double) async -> String {
-        await settleState(t0, atLeast: atLeast, quiet: quiet, max: max, fallback: fallback).note
+    private func settled(_ t0: Date, atLeast: Double = 0.15, quiet: Double = 0.3, max: Double = 2.5, fallback: Double, kind: String = "") async -> String {
+        await settleState(t0, atLeast: atLeast, quiet: quiet, max: max, fallback: fallback, kind: kind).note
     }
 
     /// Settle after a background (AX) action. The live screen is coarse (a 40×26 grid of the
     /// display), and an AX press shows no pressed-button flash, so a small change (one digit) can
     /// go unseen; the window's accessibility fingerprint is checked too. `before` = digest taken
     /// just before the action.
-    private func settleAX(_ t0: Date, window: AXUIElement?, before: Int?, max: Double = 2.5, fallback: Double) async -> (note: String, noChange: Bool) {
+    private func settleAX(_ t0: Date, window: AXUIElement?, before: Int?, max: Double = 2.5, fallback: Double, kind: String = "press") async -> (note: String, noChange: Bool) {
+        var pid: pid_t = 0
+        if let window { AXUIElementGetPid(window, &pid) }
+        let p: pid_t? = pid > 0 ? pid : nil
         guard LiveScreen.shared.running, let window, let before else {
-            return await settleState(t0, max: max, fallback: fallback)
+            return await settleState(t0, max: max, fallback: fallback, pid: p, kind: kind)
         }
         while Date().timeIntervalSince(t0) < 0.6 {
-            if LiveScreen.shared.lastChange > t0 { return await settleState(t0, max: max, fallback: fallback) }
+            if LiveScreen.shared.lastChange > t0 { return await settleState(t0, max: max, fallback: fallback, pid: p, kind: kind) }
             if AX.digest(window) != before {
                 // The tree changed. The frame may still be on its way (the stream lags ~0.1 s): if it
                 // shows up, settle on the screen as usual; if not, the change was too small to see.
                 if await LiveScreen.shared.nextChange(after: t0, timeout: 0.15) {
-                    return await settleState(t0, max: max, fallback: fallback)
+                    return await settleState(t0, max: max, fallback: fallback, pid: p, kind: kind)
                 }
+                Timing.log("settle", ["kind": kind, "app": AX.appName(window) ?? "?", "mode": "ax-digest", "end": "ax-digest",
+                                      "waited_ms": Int(Date().timeIntervalSince(t0) * 1000), "changed": true])
                 startPrefetch()
                 return ("", false)
             }
-            try? await Task.sleep(nanoseconds: 60_000_000)
+            try? await Task.sleep(nanoseconds: LiveScreen.mode == "smart" ? 30_000_000 : 60_000_000)
         }
-        return await settleState(t0, max: max, fallback: fallback)
+        return await settleState(t0, max: max, fallback: fallback, pid: p, kind: kind)
     }
 
     /// Like `settled`, and also whether the live screen saw no change at all (false without a stream).
-    private func settleState(_ t0: Date, atLeast: Double = 0.15, quiet: Double = 0.3, max: Double = 2.5, fallback: Double) async -> (note: String, noChange: Bool) {
-        let st = await LiveScreen.shared.settle(since: t0, atLeast: atLeast, quiet: quiet, max: max, fallback: fallback)
+    private func settleState(_ t0: Date, atLeast: Double = 0.15, quiet: Double = 0.3, max: Double = 2.5, fallback: Double,
+                             pid: pid_t? = nil, kind: String = "") async -> (note: String, noChange: Bool) {
+        let st = await LiveScreen.shared.settle(since: t0, atLeast: atLeast, quiet: quiet, max: max, fallback: fallback, pid: pid, kind: kind)
         startPrefetch()
         guard LiveScreen.shared.running else { return ("", false) }
         if !st.changed { return (" (no visible change)", true) }
@@ -492,7 +535,7 @@ final class Operator {
         try await beforeAction("Clicking " + (label.isEmpty ? "" : "\"\(label.prefix(50))\""), at: pt, label: label)
         let t0 = Date()
         Actions.click(x: pt.0, y: pt.1, button: button, count: count)
-        let note = await settled(t0, fallback: 0.5)
+        let note = await settled(t0, fallback: 0.5, kind: "click")
         return Result(text: lead + "clicked \(name)at (\(Int(pt.0)),\(Int(pt.1)))" + note)
     }
 
@@ -544,9 +587,10 @@ final class Operator {
                     return Result(text: "typed, but sending was DENIED by the user. The text is still in the field.", isError: true)
                 }
             }
+            let nav = LiveScreen.mode == "smart" && AXWatch.addressBarFocused()   // Return in the address bar loads a page: wait for it
             let t0 = Date()
             try Actions.key("return")
-            note += " and pressed return" + (await settled(t0, max: 4, fallback: 0.4))
+            note += " and pressed return" + (await settled(t0, max: nav ? 6 : 4, fallback: 0.4, kind: nav ? "navigate" : "return"))
         } else {
             startPrefetch()
         }
@@ -577,7 +621,7 @@ final class Operator {
             if Self.lane == "ax" { return Result(text: "SIGHT_LANE=ax: \(app) refused setting the value of \(name); nothing was typed.", isError: true) }
             return nil
         }
-        let (settleNote, noChange) = await settleAX(t0, window: win, before: before, max: 1.5, fallback: 0.2)
+        let (settleNote, noChange) = await settleAX(t0, window: win, before: before, max: 1.5, fallback: 0.2, kind: "set-text")
         if noChange, Self.lane == "auto" {
             AX.setText(el, replace: old)
             return nil
@@ -592,7 +636,7 @@ final class Operator {
             }
             let t1 = Date()
             if AX.confirm(el) {
-                note += " and confirmed it (AXConfirm, like Return)" + (await settled(t1, max: 4, fallback: 0.4))
+                note += " and confirmed it (AXConfirm, like Return)" + (await settled(t1, max: 4, fallback: 0.4, kind: "return"))
             } else if Self.lane == "ax" {
                 return Result(text: note + "; but the field has no confirm action, so Return was NOT pressed (SIGHT_LANE=ax).", isError: true)
             } else {
@@ -605,7 +649,7 @@ final class Operator {
                 try await beforeAction("Pressing return")
                 let t2 = Date()
                 try Actions.key("return")
-                note += " and pressed return" + (await settled(t2, max: 4, fallback: 0.4))
+                note += " and pressed return" + (await settled(t2, max: 4, fallback: 0.4, kind: "return"))
             }
         } else {
             startPrefetch()
@@ -622,7 +666,7 @@ final class Operator {
         try await beforeAction("Pressing \(combo)")
         let t0 = Date()
         try Actions.key(combo)
-        let note = await settled(t0, fallback: 0.35)
+        let note = await settled(t0, fallback: 0.35, kind: "key")
         return Result(text: "pressed \(combo)" + note)
     }
 
@@ -633,7 +677,7 @@ final class Operator {
         try await beforeAction("Dragging", at: a, label: la)
         Overlay.point(b.0, b.1, label: lb)
         Actions.drag(from: a, to: b, seconds: max(0.2, min(seconds, 3)), flags: Actions.flags(modifiers))
-        _ = await settled(Date(), fallback: 0.5)
+        _ = await settled(Date(), fallback: 0.5, kind: "drag")
         func name(_ l: String, _ p: (Double, Double)) -> String { l.isEmpty ? "(\(Int(p.0)),\(Int(p.1)))" : "\"\(l.prefix(50))\"" }
         return Result(text: "dragged \(name(la, a)) to \(name(lb, b))\(modifiers.map { " holding \($0)" } ?? "")")
     }
@@ -667,7 +711,7 @@ final class Operator {
         try await beforeAction("Scrolling \(direction)")
         let t0 = Date()
         Actions.scroll(x: px!, y: py!, dx: dx, dy: dy)
-        let note = await settled(t0, fallback: 0.4)
+        let note = await settled(t0, fallback: 0.4, kind: "scroll")
         return Result(text: "scrolled \(direction) \(n) at (\(Int(px!)),\(Int(py!)))" + note)
     }
 
@@ -676,7 +720,10 @@ final class Operator {
         LiveScreen.shared.watch(nil)   // the new window can be anywhere on the display
         let t0 = Date()
         try Actions.open(app: app, url: url)
-        _ = await settled(t0, atLeast: 0.5, quiet: 0.5, max: 5, fallback: 1.2)
+        // A web URL in a browser is a page load: settle waits for the browser to say it loaded.
+        let web = url.map { $0.hasPrefix("http://") || $0.hasPrefix("https://") || $0.hasPrefix("www.") } ?? false
+        let nav = LiveScreen.mode == "smart" && web && NSWorkspace.shared.frontmostApplication.map { AXWatch.isBrowser($0.processIdentifier) } == true
+        _ = await settled(t0, atLeast: 0.5, quiet: 0.5, max: nav ? 6 : 5, fallback: 1.2, kind: nav ? "navigate" : "open")
         return Result(text: "opened \([app, url].compactMap { $0 }.joined(separator: " ")); frontmost is now \(frontApp())")
     }
 

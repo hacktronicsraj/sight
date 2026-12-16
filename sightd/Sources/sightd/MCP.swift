@@ -217,7 +217,8 @@ enum MCP {
         }
         if list.count > maxSteps { out.append("only the first \(maxSteps) steps were run") }
         if a["observe_after"] as? Bool ?? true {
-            try await Task.sleep(nanoseconds: 300_000_000)
+            // Each action already waited for the screen to settle; the fixed pause is only for no live stream.
+            if !(LiveScreen.mode == "smart" && LiveScreen.shared.running) { try await Task.sleep(nanoseconds: 300_000_000) }
             let filter = (a["filter"] as? String).flatMap { $0.isEmpty ? nil : $0 }
             out.append("\n" + (try await op.observe(filter: filter)).text)
         }
