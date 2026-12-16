@@ -912,8 +912,10 @@ final class Operator {
                 let n = hit.node
                 return ((n.x + n.w / 2, n.y + n.h / 2), n.name, el)
             }
-            let c = try await pipeline.locate(q, in: try await pipeline.snapshot())
-            guard let t = c.target, t.confidence >= 0.5 else { throw SightError("could not find '\(q)' confidently; observe and pick an id") }
+            // Name match only (AX + OCR): the local vision model is slow and guesses a nearby
+            // control when the named one doesn't exist. SIGHT_LOCAL_VLM=1 brings it back.
+            let c = try await pipeline.locate(q, in: try await pipeline.snapshot(), useVLM: Operator.localVLM)
+            guard let t = c.target, t.confidence >= (Operator.localVLM ? 0.5 : 0.6) else { throw SightError("could not find '\(q)' confidently; observe and pick an id, or use find") }
             return ((t.x, t.y), t.label, t.source == "ax" ? t.axElement : nil)
         }
         throw SightError("give an element id, a query, or x and y")

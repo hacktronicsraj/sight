@@ -59,9 +59,16 @@ enum AX {
         var out: [AXNode] = []
         var stack: [(AXUIElement, Int)] = [(root, 0)]
         while let (el, depth) = stack.popLast(), out.count < maxNodes {
-            if let node = makeNode(el, depth: depth) { out.append(node) }
+            let node = makeNode(el, depth: depth)
+            if let node { out.append(node) }
             guard depth < maxDepth else { continue }
-            let kids: [AXUIElement] = attr(el, kAXChildrenAttribute) ?? []
+            var kids: [AXUIElement] = attr(el, kAXChildrenAttribute) ?? []
+            // Big tables/outlines (Finder with 800+ files) list every row as a child; reading them
+            // all took ~6 s. Only the rows on screen matter.
+            if let r = node?.role, r == "AXOutline" || r == "AXTable", kids.count > 60,
+               let rows: [AXUIElement] = attr(el, kAXVisibleRowsAttribute), !rows.isEmpty {
+                kids = rows
+            }
             for k in kids.reversed() { stack.append((k, depth + 1)) }
         }
         return (app.localizedName ?? "", out)
