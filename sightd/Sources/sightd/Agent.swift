@@ -255,6 +255,7 @@ enum Agent {
             record(rec)
             emit(json, steering ? "steer" : "start", text)
             if !steering {
+                Overlay.clearAnnotations()   // marks from the last task shouldn't linger
                 Overlay.status((opts.mode == "dry-run" ? "Dry run: " : opts.mode == "guide" ? "Guide: " : "Working on: ") + text.prefix(60))
             }
             let preamble = steering ? "" : opts.preamble
@@ -357,7 +358,7 @@ enum Agent {
             }
             switch event {
             case "done": Overlay.status(String(text.prefix(80)), style: "done", seconds: 3)
-            case "cancelled": Overlay.status("Stopped", style: "paused", seconds: 2)
+            case "cancelled": Overlay.clearAnnotations(); Overlay.status("Stopped", style: "paused", seconds: 2)
             default: Overlay.status("Couldn't finish: \(text.prefix(60))", style: "paused", seconds: 4)
             }
             waiters.forEach { $0.resume(returning: status) }

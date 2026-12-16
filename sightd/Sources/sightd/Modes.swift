@@ -262,7 +262,7 @@ enum Gate {
             if name != "drag" { shapes.append(["kind": "circle", "x": pt.0, "y": pt.1, "r": 22, "text": label]) }
             else { shapes[shapes.count - 1]["text"] = label }
             if shapes.count > 12 { shapes.removeFirst(shapes.count - 12) }
-            Overlay.annotate(shapes, seconds: 120)
+            Overlay.annotate(shapes, seconds: 30)
             Overlay.point(pt.0, pt.1, label: String(label.prefix(40)))
         }
         let guide = st.mode == "guide"
